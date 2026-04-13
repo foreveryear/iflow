@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+html { background: #ffffff; }
+body {
+  width: 720pt; height: 405pt; margin: 0; padding: 0;
+  background: #F4F6F6; font-family: Arial, sans-serif;
+  display: flex; flex-direction: column;
+}
+.header {
+  background: #1C2833; padding: 18pt 40pt;
+}
+.header h1 {
+  color: #ffffff; font-size: 26pt; margin: 0;
+}
+.content {
+  padding: 15pt 25pt; flex: 1;
+  display: flex; gap: 12pt; flex-wrap: wrap;
+}
+.module-card {
+  width: 155pt; background: #ffffff; padding: 10pt;
+  border-radius: 4pt; border-left: 4pt solid #2E86AB;
+}
+.module-title {
+  color: #1C2833; font-size: 11pt; margin: 0 0 6pt 0;
+  font-weight: bold;
+}
+.module-desc {
+  color: #2E4053; font-size: 9pt; margin: 0;
+  line-height: 1.4;
+}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>五、功能模块设计</h1>
+</div>
+<div class="content">
+  <div class="module-card">
+    <p class="module-title">用户管理模块</p>
+    <p class="module-desc">用户注册登录、角色权限管理、个人信息维护</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">数据管理模块</p>
+    <p class="module-desc">评论数据导入、增删改查、格式校验</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">预处理模块</p>
+    <p class="module-desc">文本清洗、Jieba分词、停用词过滤、TF-IDF向量化</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">情感分析模块</p>
+    <p class="module-desc">情感分类(正/负/中性)、置信度计算、统计趋势分析</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">主题挖掘模块</p>
+    <p class="module-desc">LDA主题提取、关键词展示、观点汇总</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">可视化模块</p>
+    <p class="module-desc">情感分布饼图、词云、主题柱状图、趋势折线图</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">导出模块</p>
+    <p class="module-desc">Excel数据导出、CSV导出、分析报告生成</p>
+  </div>
+  <div class="module-card">
+    <p class="module-title">管理员模块</p>
+    <p class="module-desc">用户管理、数据管理、自定义词典配置</p>
+  </div>
+</div>
+</body>
+</html>

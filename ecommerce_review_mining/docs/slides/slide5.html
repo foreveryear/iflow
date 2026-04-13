@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+html { background: #ffffff; }
+body {
+  width: 720pt; height: 405pt; margin: 0; padding: 0;
+  background: #F4F6F6; font-family: Arial, sans-serif;
+  display: flex; flex-direction: column;
+}
+.header {
+  background: #1C2833; padding: 18pt 40pt;
+}
+.header h1 {
+  color: #ffffff; font-size: 26pt; margin: 0;
+}
+.content {
+  padding: 15pt 40pt; flex: 1;
+  display: flex; flex-direction: column; align-items: center;
+}
+.arch-diagram {
+  display: flex; flex-direction: column; align-items: center; gap: 6pt;
+  margin-top: 8pt;
+}
+.layer {
+  width: 560pt; padding: 10pt 15pt; border-radius: 4pt;
+  text-align: center;
+}
+.layer p {
+  margin: 0;
+}
+.layer-title {
+  font-size: 13pt; font-weight: bold;
+}
+.layer-content {
+  font-size: 10pt;
+}
+.layer1 { background: #2E86AB; }
+.layer1 p { color: #ffffff; }
+.layer2 { background: #1C2833; }
+.layer2 p { color: #F4F6F6; }
+.layer3 { background: #2E4053; }
+.layer3 p { color: #AAB7B8; }
+.arrow p {
+  font-size: 16pt; color: #AAB7B8; margin: 0;
+}
+.desc-row {
+  display: flex; gap: 15pt; margin-top: 12pt;
+}
+.desc-item {
+  background: #ffffff; padding: 8pt 12pt; border-radius: 4pt;
+  flex: 1; text-align: center;
+}
+.desc-item p {
+  color: #2E4053; font-size: 10pt; margin: 0;
+}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>四、系统架构设计</h1>
+</div>
+<div class="content">
+  <div class="arch-diagram">
+    <div class="layer layer1">
+      <p class="layer-title">表示层（前端）</p>
+      <p class="layer-content">HTML + CSS + JavaScript + ECharts</p>
+    </div>
+    <div class="arrow"><p>HTTP/HTTPS</p></div>
+    <div class="layer layer2">
+      <p class="layer-title">业务逻辑层（后端）</p>
+      <p class="layer-content">Flask + NLP处理模块（预处理、情感分析、主题挖掘）</p>
+    </div>
+    <div class="arrow"><p>SQLAlchemy ORM</p></div>
+    <div class="layer layer3">
+      <p class="layer-title">数据层（数据库）</p>
+      <p class="layer-content">MySQL 8.0（用户、评论、情感、主题数据）</p>
+    </div>
+  </div>
+  <div class="desc-row">
+    <div class="desc-item">
+      <p><b>B/S架构</b>：浏览器访问，无需安装客户端</p>
+    </div>
+    <div class="desc-item">
+      <p><b>三层分离</b>：高内聚低耦合，便于维护扩展</p>
+    </div>
+    <div class="desc-item">
+      <p><b>RESTful API</b>：前后端分离，接口规范统一</p>
+    </div>
+  </div>
+</div>
+</body>
+</html>

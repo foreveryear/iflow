@@ -1,0 +1,3354 @@
+"""
+淘宝商品评论爬虫模块
+使用Selenium模拟浏览器爬取淘宝商品评论
+"""
+import os
+import time
+import re
+import json
+import random
+from datetime import datetime, timedelta
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
+
+
+class TaobaoCommentCrawler:
+    """淘宝评论爬虫"""
+    
+    # Cookie保存路径
+    COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'taobao_cookies.json')
+    
+    def __init__(self, headless=False):
+        """
+        初始化爬虫
+        
+        Args:
+            headless: 是否使用无头模式（后台运行，不显示浏览器窗口）
+                     注意：登录阶段仍会显示窗口以便扫码，登录成功后才会切换到无头模式
+        """
+        self.driver = None
+        self.headless = headless
+        self.logged_in = False
+        self.comments = []
+        self._saved_cookies = None  # 保存登录成功后的cookies
+        
+    def init_driver(self, force_headless=None):
+        """
+        初始化浏览器驱动
+        
+        Args:
+            force_headless: 强制指定是否使用无头模式，None则使用self.headless
+        """
+        use_headless = force_headless if force_headless is not None else self.headless
+        options = Options()
+        
+        if use_headless:
+            options.add_argument('--headless')
+        
+        # 反爬设置
+        options.add_argument('--disable-blink-features=AutomationControlled')
+        options.add_experimental_option('excludeSwitches', ['enable-automation'])
+        options.add_experimental_option('useAutomationExtension', False)
+        options.add_argument('--disable-gpu')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        options.add_argument('--window-size=1920,1080')
+        
+        # 设置User-Agent
+        options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+        
+        try:
+            # 查找 chromedriver 路径
+            crawler_dir = os.path.dirname(os.path.abspath(__file__))
+            chromedriver_path = os.path.join(crawler_dir, 'chromedriver.exe')
+            
+            if os.path.exists(chromedriver_path):
+                from selenium.webdriver.chrome.service import Service
+                service = Service(executable_path=chromedriver_path)
+                self.driver = webdriver.Chrome(service=service, options=options)
+            else:
+                self.driver = webdriver.Chrome(options=options)
+            
+            # 执行反爬脚本
+            self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
+                'source': '''
+                    Object.defineProperty(navigator, 'webdriver', {
+                        get: () => undefined
+                    })
+                '''
+            })
+            
+            # 设置页面加载超时（防止页面卡死）
+            self.driver.set_page_load_timeout(10)  # 优化：从20秒减少到10秒
+            # 设置脚本执行超时
+            self.driver.set_script_timeout(10)  # 优化：从20秒减少到10秒
+            # 设置隐式等待时间
+            self.driver.implicitly_wait(2)  # 优化：从5秒减少到2秒
+            
+            print("浏览器驱动初始化成功")
+            return True
+        except Exception as e:
+            print(f"浏览器驱动初始化失败: {e}")
+            print("请确保已安装ChromeDriver并配置到PATH环境变量")
+            return False
+    
+    def login(self, wait_time=120):
+        """
+        登录淘宝（需要手动扫码）
+        
+        Args:
+            wait_time: 等待登录的最长时间（秒）
+            
+        Returns:
+            bool: 登录是否成功
+        """
+        # 如果选择了后台模式，尝试先加载已保存的cookies
+        if self.headless:
+            # 尝试用无头模式加载已保存的cookies
+            if self._load_cookies():
+                print("【提示】已加载保存的登录状态，无需重新登录")
+                self.logged_in = True
+                return True
+            
+            # 没有保存的cookies，需要重新登录
+            print("=" * 60)
+            print("【重要提示】您选择了后台模式，但需要先登录淘宝账号")
+            print("即将打开浏览器窗口，请在窗口中扫码登录")
+            print("登录成功后，浏览器会自动切换到后台模式继续运行")
+            print("=" * 60)
+            
+            # 关闭可能存在的无头浏览器
+            if self.driver:
+                self.driver.quit()
+                self.driver = None
+            
+            # 用可见窗口打开浏览器进行登录
+            if not self.init_driver(force_headless=False):
+                return False
+        
+        else:
+            # 非后台模式，正常初始化
+            if not self.driver:
+                if not self.init_driver():
+                    return False
+        
+        try:
+            # 检查当前是否已经在登录页面
+            current_url = self.driver.current_url.lower()
+            already_on_login_page = 'login.taobao.com' in current_url or 'login' in current_url
+            
+            if not already_on_login_page:
+                print("=" * 50)
+                print("正在打开淘宝登录页面...")
+                print("=" * 50)
+                
+                # 打开淘宝登录页面
+                self.driver.get('https://login.taobao.com/')
+                time.sleep(2)  # 优化：从3秒减少到2秒
+            else:
+                print("=" * 50)
+                print("检测到已在登录页面，等待登录...")
+                print("=" * 50)
+            
+            print(f"\n【重要】请在 {wait_time} 秒内完成以下操作：")
+            print("1. 在浏览器窗口中使用淘宝APP扫码登录")
+            print("2. 登录成功后，浏览器会自动跳转")
+            print("3. 请等待系统检测到登录成功...")
+            if self.headless:
+                print("4. 登录成功后浏览器将自动切换到后台模式")
+            print("=" * 50)
+            
+            start_time = time.time()
+            
+            while time.time() - start_time < wait_time:
+                try:
+                    current_url = self.driver.current_url
+                    current_title = self.driver.title
+                    
+                    # 打印当前状态（每10秒打印一次）
+                    elapsed = int(time.time() - start_time)
+                    if elapsed % 10 == 0 and elapsed > 0:
+                        remaining = wait_time - elapsed
+                        print(f"[{elapsed}s] 等待登录... 剩余 {remaining} 秒")
+                    
+                    # 检测方式1: URL不再包含login.taobao.com
+                    if 'login.taobao.com' not in current_url:
+                        print(f"\n检测到页面跳转: {current_url}")
+                        
+                        # 等待页面稳定
+                        time.sleep(1)  # 优化：从2秒减少到1秒
+                        
+                        # 检测是否有登录后的用户信息
+                        if self._verify_logged_in():
+                            print("\n" + "=" * 50)
+                            print("登录成功！")
+                            print("=" * 50)
+                            self.logged_in = True
+                            
+                            # 保存cookies
+                            self._save_cookies()
+                            
+                            # 如果选择了后台模式，切换到无头浏览器
+                            if self.headless:
+                                print("\n【提示】正在切换到后台模式...")
+                                self._switch_to_headless()
+                            
+                            return True
+                    
+                    # 检测方式2: 页面标题变化
+                    if '登录' not in current_title and 'login' not in current_title.lower():
+                        if self._verify_logged_in():
+                            print("\n" + "=" * 50)
+                            print("登录成功！")
+                            print("=" * 50)
+                            self.logged_in = True
+                            
+                            # 保存cookies
+                            self._save_cookies()
+                            
+                            # 如果选择了后台模式，切换到无头浏览器
+                            if self.headless:
+                                print("\n【提示】正在切换到后台模式...")
+                                self._switch_to_headless()
+                            
+                            return True
+                            
+                except Exception as e:
+                    print(f"检测过程出错: {e}")
+                
+                time.sleep(2)
+            
+            print("\n" + "=" * 50)
+            print("登录超时！请重试。")
+            print("=" * 50)
+            return False
+            
+        except Exception as e:
+            print(f"登录过程出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    def _verify_logged_in(self):
+        """验证是否已登录（不跳转页面）"""
+        try:
+            # 检查登录后的用户名元素
+            user_selectors = [
+                '.site-nav-user a',
+                '.site-nav-login-info-nick',
+                '.member-nick',
+                '.j_Username',
+                'a[class*="username"]',
+                'span[class*="nick"]',
+            ]
+            
+            for selector in user_selectors:
+                try:
+                    elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    for elem in elements:
+                        text = elem.text.strip()
+                        # 排除"登录"、"注册"等文字
+                        if text and len(text) > 0 and text not in ['登录', '注册', '免费注册', '']:
+                            print(f"找到用户: {text}")
+                            return True
+                except:
+                    continue
+            
+            # 检查是否有"亲"字（淘宝登录后常见称呼）
+            page_source = self.driver.page_source
+            if '亲，' in page_source or '亲,' in page_source:
+                return True
+            
+            # 检查cookies
+            cookies = self.driver.get_cookies()
+            has_login_cookie = False
+            for cookie in cookies:
+                if cookie['name'] in ['_tb_token_', 'sg', 'uc1', 'uc3', 'uc4', 'mtop_partitioned_detect']:
+                    has_login_cookie = True
+                    break
+            
+            if has_login_cookie:
+                print("检测到登录凭证cookie")
+                return True
+                
+            return False
+            
+        except Exception as e:
+            print(f"验证登录状态出错: {e}")
+            return False
+    
+    def _save_cookies(self):
+        """保存登录cookies到文件"""
+        try:
+            cookies = self.driver.get_cookies()
+            import json
+            with open(self.COOKIE_FILE, 'w', encoding='utf-8') as f:
+                json.dump(cookies, f, ensure_ascii=False)
+            print(f"【提示】登录状态已保存到: {self.COOKIE_FILE}")
+            self._saved_cookies = cookies
+            return True
+        except Exception as e:
+            print(f"保存cookies失败: {e}")
+            return False
+    
+    def _load_cookies(self):
+        """从文件加载cookies，尝试免登录"""
+        try:
+            if not os.path.exists(self.COOKIE_FILE):
+                print("【提示】未找到保存的登录状态")
+                return False
+            
+            import json
+            with open(self.COOKIE_FILE, 'r', encoding='utf-8') as f:
+                cookies = json.load(f)
+            
+            # 初始化无头浏览器
+            if not self.init_driver(force_headless=True):
+                return False
+            
+            # 先访问淘宝首页建立域名
+            self.driver.get('https://www.taobao.com/')
+            time.sleep(2)
+            
+            # 添加cookies
+            for cookie in cookies:
+                try:
+                    # 移除可能导致问题的字段
+                    cookie.pop('sameSite', None)
+                    cookie.pop('expiry', None)
+                    self.driver.add_cookie(cookie)
+                except Exception as e:
+                    print(f"添加cookie失败: {e}")
+                    continue
+            
+            # 刷新页面验证登录状态
+            self.driver.get('https://www.taobao.com/')
+            time.sleep(3)
+            
+            if self._verify_logged_in():
+                print("【提示】成功恢复登录状态")
+                self._saved_cookies = cookies
+                return True
+            else:
+                print("【提示】保存的登录状态已过期，需要重新登录")
+                # 删除过期的cookies文件
+                try:
+                    os.remove(self.COOKIE_FILE)
+                except:
+                    pass
+                return False
+                
+        except Exception as e:
+            print(f"加载cookies失败: {e}")
+            return False
+    
+    def _switch_to_headless(self):
+        """切换到无头模式浏览器"""
+        try:
+            # 保存当前cookies
+            if not self._saved_cookies:
+                self._save_cookies()
+            
+            # 关闭当前浏览器
+            self.driver.quit()
+            self.driver = None
+            
+            # 用无头模式重新打开浏览器
+            if not self.init_driver(force_headless=True):
+                print("【警告】切换到无头模式失败，将继续使用可见窗口")
+                return False
+            
+            # 先访问淘宝首页
+            self.driver.get('https://www.taobao.com/')
+            time.sleep(2)
+            
+            # 恢复cookies
+            if self._saved_cookies:
+                for cookie in self._saved_cookies:
+                    try:
+                        cookie.pop('sameSite', None)
+                        cookie.pop('expiry', None)
+                        self.driver.add_cookie(cookie)
+                    except:
+                        continue
+            
+            # 刷新验证
+            self.driver.get('https://www.taobao.com/')
+            time.sleep(2)
+            
+            print("【提示】已切换到后台模式")
+            return True
+            
+        except Exception as e:
+            print(f"切换到无头模式失败: {e}")
+            return False
+    
+    def _check_login_success(self):
+        """检查是否登录成功（已废弃，保留兼容）"""
+        return self._verify_logged_in()
+    
+    def _check_login_cookies(self):
+        """检查cookies中是否有登录凭证（已废弃，保留兼容）"""
+        return self._verify_logged_in()
+    
+    def crawl_comments(self, item_id, max_comments=100, progress_callback=None, platform=None):
+        """
+        爬取商品评论
+        
+        Args:
+            item_id: 商品ID（可以从商品URL中获取）
+            max_comments: 最大爬取评论数量（默认100条）
+            progress_callback: 进度回调函数，参数为(current, total, message)
+            platform: 平台 ('taobao', 'tmall', 'jd')，如果为None则自动检测
+            
+        Returns:
+            list: 评论列表
+        """
+        if not self.driver:
+            if not self.init_driver():
+                return []
+        
+        self.comments = []
+        
+        try:
+            original_input = item_id  # 保存原始输入
+            
+            # 如果item_id看起来像URL，先提取ID和平台
+            if 'http' in item_id or '.' in item_id:
+                extracted_id, detected_platform = extract_item_id(item_id)
+                if extracted_id:
+                    # 如果是短链接，直接使用原始URL
+                    if 'm.tb.cn' in item_id:
+                        url = item_id
+                        if not url.startswith('http'):
+                            url = 'https://' + url
+                        platform_name = '淘宝'
+                        item_id = extracted_id
+                        print(f"【短链接】检测到淘宝短链接，将直接访问: {url}")
+                    else:
+                        item_id = extracted_id
+                        if platform is None:
+                            platform = detected_platform
+            
+            # 根据平台构建URL（如果不是短链接）
+            if 'url' not in locals():
+                if platform == 'jd':
+                    url = f'https://item.jd.com/{item_id}.html'
+                    platform_name = '京东'
+                elif platform == 'tmall':
+                    url = f'https://detail.tmall.com/item.htm?id={item_id}'
+                    platform_name = '天猫'
+                else:
+                    # 默认淘宝
+                    url = f'https://item.taobao.com/item.htm?id={item_id}'
+                    platform_name = '淘宝'
+            
+            print(f"正在访问{platform_name}商品页面: {url}")
+            if progress_callback:
+                progress_callback(0, max_comments, f'正在访问{platform_name}商品页面...')
+            
+            # 尝试访问商品页面，带有异常处理和重试
+            max_retries = 2
+            for attempt in range(max_retries + 1):
+                try:
+                    # 设置页面加载超时
+                    self.driver.set_page_load_timeout(20)
+                    self.driver.get(url)
+                    print(f"  ✓ 页面加载成功")
+                    break
+                except TimeoutException:
+                    if attempt < max_retries:
+                        print(f"  【警告】页面加载超时，第{attempt + 1}次重试...")
+                        time.sleep(2)
+                    else:
+                        print(f"  【错误】页面加载超时，已重试{max_retries}次")
+                        if progress_callback:
+                            progress_callback(0, max_comments, '页面加载超时，请检查网络或商品链接')
+                        return []
+                except Exception as e:
+                    print(f"  【错误】访问页面失败: {e}")
+                    if attempt < max_retries:
+                        print(f"  第{attempt + 1}次重试...")
+                        time.sleep(2)
+                    else:
+                        if progress_callback:
+                            progress_callback(0, max_comments, f'访问页面失败: {str(e)}')
+                        return []
+            
+            # 等待页面加载完成（使用快速动态检测）
+            print("  等待页面初始加载...")
+            # 快速检查页面是否加载完成
+            page_loaded = False
+            for _ in range(15):  # 最多等待1.5秒（0.1 * 15）
+                try:
+                    ready_state = self.driver.execute_script("return document.readyState;")
+                    if ready_state == "complete":
+                        # 额外检查关键元素是否存在
+                        has_content = self.driver.execute_script("""
+                            return document.body && document.body.innerHTML.length > 1000;
+                        """)
+                        if has_content:
+                            page_loaded = True
+                            break
+                except:
+                    pass
+                time.sleep(0.1)  # 优化：更快的轮询间隔
+            
+            if not page_loaded:
+                time.sleep(0.1)  # 优化：减少额外等待时间到0.1秒
+            
+            # 检查当前URL，确保页面确实跳转到了商品页面
+            current_url = self.driver.current_url
+            print(f"  当前页面URL: {current_url}")
+            
+            # 处理重定向中间页面（如淘宝短链接 m.tb.cn）
+            if 'm.tb.cn' in current_url or 'item' not in current_url:
+                print("  检测到可能需要处理中间页面...")
+                if self._handle_redirect_page():
+                    current_url = self.driver.current_url
+                    print(f"  处理后的URL: {current_url}")
+                else:
+                    # 优化：快速检测页面重定向，减少等待时间
+                    print("  等待页面重定向...")
+                    for wait_i in range(4):  # 减少到4次轮询
+                        time.sleep(0.3)  # 减少到0.3秒
+                        new_url = self.driver.current_url
+                        if new_url != current_url:
+                            current_url = new_url
+                            print(f"  重定向进度 ({wait_i+1}/4): {current_url}")
+                            if 'item' in current_url or 'detail' in current_url:
+                                break
+                        # 检查页面是否加载完成
+                        try:
+                            if self.driver.execute_script("return document.readyState;") == "complete":
+                                # 如果页面已完成且URL稳定，提前退出
+                                if wait_i >= 1:  # 至少等待1轮确保稳定
+                                    break
+                        except:
+                            pass
+                    
+                    print(f"  最终URL: {current_url}")
+            
+            # 再次检查是否是中间页面
+            if 'm.tb.cn' in current_url or ('item' not in current_url and 'detail' not in current_url):
+                print("  【警告】可能无法正确跳转到商品页面，尝试备用方案...")
+                self._handle_redirect_page()
+            
+            # 检查是否是错误页面
+            if self._is_error_page():
+                error_msg = self._get_error_message()
+                print(f"\n【错误】{error_msg}")
+                if progress_callback:
+                    progress_callback(0, max_comments, error_msg)
+                return []
+            
+            # 检查是否需要登录（仅淘宝/天猫需要）
+            current_url_lower = self.driver.current_url.lower()
+            needs_taobao_login = (
+                ('login' in current_url_lower and 
+                 ('taobao' in current_url_lower or 'tmall' in current_url_lower)) or
+                ('login.taobao.com' in current_url_lower)
+            )
+            
+            # 根据平台判断是否需要登录
+            if platform == 'jd':
+                # 京东平台不需要淘宝登录，直接继续
+                print("【提示】京东商品，无需淘宝登录")
+            elif needs_taobao_login or ('login' in current_url_lower and platform in ['taobao', 'tmall', None]):
+                print("需要登录才能查看评论")
+                # 保存当前商品URL，登录后需要返回
+                saved_url = url
+                print(f"【提示】当前商品页面: {saved_url}")
+                print("【提示】即将进行登录，登录成功后会自动返回商品页面...")
+                
+                if not self.login():
+                    return []
+                
+                # 登录成功后，重新导航到商品页面
+                print(f"\n【提示】登录成功，正在返回商品页面: {saved_url}")
+                self.driver.get(saved_url)
+                time.sleep(random.uniform(0.3, 0.5))  # 优化：减少到0.3-0.5秒
+                
+                # 再次检查是否仍需登录
+                if 'login' in self.driver.current_url.lower():
+                    print("登录后仍跳转到登录页，可能登录失败")
+                    return []
+            
+            # 再次检查是否是错误页面
+            if self._is_error_page():
+                error_msg = self._get_error_message()
+                print(f"\n【错误】{error_msg}")
+                if progress_callback:
+                    progress_callback(0, max_comments, error_msg)
+                return []
+            
+            # 尝试获取商品名称
+            product_name = self._get_product_name()
+            print(f"商品名称: {product_name}")
+            if progress_callback:
+                progress_callback(0, max_comments, f'商品: {product_name[:30]}...')
+            
+            # 点击"用户评价"标签
+            print("  正在点击'用户评价'标签...")
+            if not self._click_comment_tab():
+                print("  警告: 未能点击用户评价标签，将继续尝试提取评论...")
+            
+            # 减少等待时间
+            print("  等待评论区域加载...")
+            time.sleep(0.3)  # 减少到0.3秒
+            
+            # 尝试点击"查看全部评价"按钮，跳转到完整评论页面
+            print("  正在点击'查看全部评价'按钮...")
+            if self._click_show_all_comments():
+                print("  ✓ 已跳转到完整评论页面")
+                time.sleep(0.3)  # 减少到0.3秒
+            else:
+                print("  继续在当前页面提取评论")
+            
+            # 快速检查评论是否已加载
+            print("  检查评论是否已加载...")
+            comments_loaded = False
+            for wait_count in range(2):  # 减少到2次
+                try:
+                    # 检查是否有评论内容
+                    has_comments = self.driver.execute_script("""
+                        var selectors = [
+                            '.Comment--H5QmJwe9',
+                            '[class*="Comment--"]',
+                            '[class*="rate-item"]',
+                            '.comment-item'
+                        ];
+                        for (var i = 0; i < selectors.length; i++) {
+                            var els = document.querySelectorAll(selectors[i]);
+                            if (els.length > 0) {
+                                for (var j = 0; j < els.length; j++) {
+                                    if (els[j].textContent && els[j].textContent.length > 10) return true;
+                                }
+                            }
+                        }
+                        return false;
+                    """)
+                    
+                    if has_comments:
+                        print("  ✓ 评论区域已加载")
+                        comments_loaded = True
+                        break
+                    
+                    # 快速检查间隔
+                    print(f"  等待评论加载... ({wait_count + 1}/2)")
+                    time.sleep(0.2)
+                    
+                except Exception as wait_err:
+                    break
+            
+            if not comments_loaded:
+                print("  警告: 评论可能未完全加载，将尝试继续提取...")
+            
+            # 爬取评论 - 按数量爬取
+            page = 1
+            while len(self.comments) < max_comments:
+                print(f"正在爬取第 {page} 页评论... (当前已获取 {len(self.comments)}/{max_comments} 条)")
+                if progress_callback:
+                    progress_callback(len(self.comments), max_comments, f'正在爬取第 {page} 页...')
+                
+                # 获取当前页评论
+                comments = self._extract_comments(product_name, item_id)
+                
+                # 如果没有获取到新评论，说明已经没有更多评论了
+                if len(comments) == 0:
+                    print("  当前页没有评论，停止爬取")
+                    break
+                
+                self.comments.extend(comments)
+                print(f"第 {page} 页获取到 {len(comments)} 条评论，累计 {len(self.comments)} 条")
+                
+                if progress_callback:
+                    progress_callback(len(self.comments), max_comments, f'第 {page} 页获取 {len(comments)} 条')
+                
+                # 如果已经达到目标数量，停止爬取
+                if len(self.comments) >= max_comments:
+                    print(f"已达到目标数量 {max_comments} 条，停止爬取")
+                    break
+                
+                # 翻页
+                if not self._next_page():
+                    print("无法翻到下一页，停止爬取")
+                    break
+                time.sleep(random.uniform(0.3, 0.5))  # 减少到0.3-0.5秒
+                page += 1
+            
+            # 如果评论数量超过目标，截取到目标数量
+            if len(self.comments) > max_comments:
+                self.comments = self.comments[:max_comments]
+            
+            print(f"共爬取 {len(self.comments)} 条评论")
+            return self.comments
+            
+        except Exception as e:
+            print(f"爬取评论时出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return self.comments
+    
+    def _handle_redirect_page(self):
+        """
+        处理重定向中间页面（如淘宝短链接 m.tb.cn 重定向后的页面）
+        这些页面可能有"继续访问"、"打开App"等按钮需要处理
+        
+        Returns:
+            bool: 是否处理了中间页面
+        """
+        try:
+            current_url = self.driver.current_url
+            page_source = self.driver.page_source
+            
+            print(f"  检查是否为中间页面...")
+            
+            # 检测常见的中间页面特征
+            intermediate_indicators = [
+                '打开淘宝',
+                '打开App',
+                '继续访问',
+                '在浏览器查看',
+                '已停止访问该网页',
+                '如需浏览',
+            ]
+            
+            is_intermediate = any(indicator in page_source for indicator in intermediate_indicators)
+            
+            if not is_intermediate and 'm.tb.cn' not in current_url:
+                return False
+            
+            print(f"  [检测到中间页面] URL: {current_url}")
+            
+            # 尝试点击"继续访问"或"在浏览器查看"按钮
+            continue_button_selectors = [
+                ("xpath", "//*[contains(text(), '继续访问')]"),
+                ("xpath", "//*[contains(text(), '在浏览器查看')]"),
+                ("xpath", "//*[contains(text(), '查看商品详情')]"),
+                ("xpath", "//*[contains(text(), '打开看看')]"),
+                ("css", "[class*='continue']"),
+                ("css", "[class*='open']"),
+                ("css", "a[href*='item']"),
+                ("css", "a[href*='detail']"),
+            ]
+            
+            for by_type, selector in continue_button_selectors:
+                try:
+                    if by_type == "xpath":
+                        elements = self.driver.find_elements(By.XPATH, selector)
+                    else:
+                        elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    
+                    for element in elements:
+                        if element.is_displayed():
+                            text = element.text.strip() if element.text else ""
+                            print(f"  找到按钮: {text}")
+                            
+                            # 滚动到按钮
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                            time.sleep(1)
+                            
+                            # 点击按钮
+                            try:
+                                element.click()
+                            except:
+                                self.driver.execute_script("arguments[0].click();", element)
+                            
+                            print(f"  ✓ 点击按钮成功，等待页面跳转...")
+                            time.sleep(3)
+                            
+                            # 等待页面跳转完成
+                            for _ in range(10):
+                                new_url = self.driver.current_url
+                                if new_url != current_url and ('item' in new_url or 'detail' in new_url):
+                                    print(f"  ✓ 已跳转到商品页面: {new_url}")
+                                    return True
+                                time.sleep(1)
+                            
+                            return True
+                except Exception as e:
+                    continue
+            
+            # 如果没有找到按钮，尝试直接提取商品链接
+            try:
+                print("  尝试提取商品链接...")
+                item_link = self.driver.execute_script("""
+                    var links = document.querySelectorAll('a[href*="item"], a[href*="detail"]');
+                    for (var i = 0; i < links.length; i++) {
+                        var href = links[i].getAttribute('href');
+                        if (href && (href.includes('item') || href.includes('detail'))) {
+                            return href;
+                        }
+                    }
+                    return null;
+                """)
+                
+                if item_link:
+                    if not item_link.startswith('http'):
+                        item_link = 'https:' + item_link
+                    print(f"  提取到商品链接: {item_link}")
+                    self.driver.get(item_link)
+                    time.sleep(3)
+                    return True
+            except Exception as e:
+                print(f"  提取链接失败: {e}")
+            
+            print("  未能处理中间页面，继续尝试...")
+            return False
+            
+        except Exception as e:
+            print(f"  处理中间页面时出错: {e}")
+            return False
+    
+    def _is_error_page(self):
+        """检测是否是错误页面"""
+        try:
+            current_url = self.driver.current_url.lower()
+            page_source = self.driver.page_source
+            page_title = self.driver.title
+            
+            # 检查URL是否包含错误标识
+            if 'error' in current_url or 'noitem' in current_url:
+                return True
+            
+            # 检查页面标题
+            if '宝贝不存在' in page_title or '页面不存在' in page_title or '访问受限' in page_title:
+                return True
+            
+            # 检查页面内容
+            error_keywords = [
+                '您查看的宝贝不存在',
+                '可能已下架或者被转移',
+                '很抱歉，您查看的宝贝不存在',
+                '页面不存在',
+                '商品已下架',
+                '商品不存在',
+                '该商品已下架',
+                '访问受限',
+                '请使用我们的App',
+                '请在手机淘宝打开',
+                '请在App内查看',
+                '当前访问人数过多',
+                '系统繁忙',
+            ]
+            
+            for keyword in error_keywords:
+                if keyword in page_source:
+                    print(f"  [检测到错误页面] 关键词: {keyword}")
+                    return True
+            
+            # 检查是否是空页面或加载失败
+            if len(page_source) < 1000:
+                print("  [警告] 页面内容过少，可能加载失败")
+                return True
+            
+            # 检查是否需要使用手机淘宝App
+            if 'taobao' in current_url and ('请在' in page_source or '使用App' in page_source):
+                print("  [警告] 页面要求使用手机淘宝App")
+                return True
+            
+            return False
+            
+        except Exception as e:
+            print(f"检测错误页面时出错: {e}")
+            return False
+    
+    def _get_error_message(self):
+        """获取错误页面的错误信息"""
+        try:
+            page_source = self.driver.page_source
+            
+            # 尝试提取错误信息
+            error_messages = [
+                ('您查看的宝贝不存在，可能已下架或者被转移', '商品不存在，可能已下架或被转移'),
+                ('商品已下架', '商品已下架'),
+                ('页面不存在', '页面不存在'),
+            ]
+            
+            for source_text, display_text in error_messages:
+                if source_text in page_source:
+                    return display_text
+            
+            # 检查URL
+            current_url = self.driver.current_url
+            if 'error.item.taobao.com' in current_url:
+                return '商品不存在或已下架，请检查商品ID是否正确'
+            if 'noitem' in current_url:
+                return '商品不存在，请检查商品ID是否正确'
+            
+            return '商品页面无法访问，请检查商品ID或链接是否正确'
+            
+        except Exception as e:
+            return f'访问商品页面出错: {e}'
+            
+            # 点击"累计评价"标签
+            if not self._click_comment_tab():
+                print("无法找到评论标签，尝试滚动页面...")
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight/2);")
+                time.sleep(0.1)  # 最小等待
+                if not self._click_comment_tab():
+                    print("仍未找到评论标签")
+                    if progress_callback:
+                        progress_callback(0, max_comments, '未找到评论区域，页面可能已变化')
+                    return []
+            
+            time.sleep(random.uniform(0.1, 0.2))  # 最小等待
+            
+            # 爬取评论 - 按数量爬取
+            page = 1
+            while len(self.comments) < max_comments:
+                print(f"正在爬取第 {page} 页评论... (当前已获取 {len(self.comments)}/{max_comments} 条)")
+                if progress_callback:
+                    progress_callback(len(self.comments), max_comments, f'正在爬取第 {page} 页...')
+                
+                # 获取当前页评论
+                comments = self._extract_comments(product_name, item_id)
+                
+                # 如果没有获取到新评论，说明已经没有更多评论了
+                if len(comments) == 0:
+                    print("  当前页没有评论，停止爬取")
+                    break
+                
+                self.comments.extend(comments)
+                print(f"第 {page} 页获取到 {len(comments)} 条评论，累计 {len(self.comments)} 条")
+                
+                if progress_callback:
+                    progress_callback(len(self.comments), max_comments, f'第 {page} 页获取 {len(comments)} 条')
+                
+                # 如果已经达到目标数量，停止爬取
+                if len(self.comments) >= max_comments:
+                    print(f"已达到目标数量 {max_comments} 条，停止爬取")
+                    break
+                
+                # 翻页
+                if not self._next_page():
+                    print("无法翻到下一页，停止爬取")
+                    break
+                time.sleep(random.uniform(0.1, 0.2))  # 最小等待
+                page += 1
+            
+            # 如果评论数量超过目标，截取到目标数量
+            if len(self.comments) > max_comments:
+                self.comments = self.comments[:max_comments]
+            
+            print(f"共爬取 {len(self.comments)} 条评论")
+            return self.comments
+            
+        except Exception as e:
+            print(f"爬取评论时出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return self.comments
+    
+    def _get_product_name(self):
+        """获取商品名称"""
+        try:
+            # 尝试多种选择器（支持淘宝、天猫、京东）
+            selectors = [
+                # 京东商品标题
+                '.sku-name',
+                '.itemInfo-wrap .sku-name',
+                '.itemInfo-wrap .item-name',
+                'h1.sku-name',
+                '.product-intro .item-name',
+                # 淘宝/天猫商品标题
+                'h1[data-title]',
+                '.tb-main-title',
+                'h1.Title--titleText--3CtnTxO',
+                '.ItemHeader--mainTitle--3Iq5wMl span',
+                '.tb-detail-hd h1',
+                # 通用标题选择器
+                'h1[class*="title"]',
+                'h1[class*="name"]',
+                '.product-title',
+                '.goods-title',
+            ]
+            
+            for selector in selectors:
+                try:
+                    element = self.driver.find_element(By.CSS_SELECTOR, selector)
+                    text = element.text.strip()
+                    if text and len(text) > 2:
+                        print(f"  [商品名称] 使用选择器: {selector}")
+                        return text
+                except NoSuchElementException:
+                    continue
+            
+            # 尝试从页面标题获取
+            page_title = self.driver.title
+            if page_title:
+                # 清理页面标题，移除网站名称
+                for suffix in ['-京东', '_京东', '-淘宝', '_淘宝', '-天猫', '_天猫', '京东(JD.COM)', '淘宝网', '天猫']:
+                    if suffix in page_title:
+                        page_title = page_title.split(suffix)[0].strip()
+                        break
+                if page_title and len(page_title) > 2:
+                    print(f"  [商品名称] 从页面标题获取: {page_title}")
+                    return page_title
+            
+            return "未知商品"
+        except Exception as e:
+            print(f"  获取商品名称失败: {e}")
+            return "未知商品"
+    
+    def _click_comment_tab(self):
+        """点击评论标签 - 增强版，改进滚动逻辑"""
+        try:
+            print("  正在查找评论标签...")
+            
+            # 检测当前平台
+            current_url = self.driver.current_url
+            is_jd = 'jd.com' in current_url
+            
+            if is_jd:
+                # 京东标签选择器
+                jd_selectors = [
+                    ("xpath", "//*[contains(text(), '买家评价')]"),
+                    ("xpath", "//*[contains(text(), '大家评')]"),
+                    ("xpath", "//a[contains(@href, '#comment')]"),
+                    ("css", "[data-anchor='comment']"),
+                    ("css", "#detail .tab-con:nth-child(1)"),  # 通常是第一个标签
+                ]
+                
+                for by_type, selector in jd_selectors:
+                    try:
+                        if by_type == "xpath":
+                            elements = self.driver.find_elements(By.XPATH, selector)
+                        else:
+                            elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                        
+                        for element in elements:
+                            if element.is_displayed():
+                                text = element.text.strip() if element.text else ""
+                                if '评价' in text or 'comment' in selector:
+                                    print(f"  找到京东评价标签: {text}")
+                                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                                    time.sleep(0.1)  # 最小等待
+                                    try:
+                                        element.click()
+                                        print("  点击京东评价标签成功")
+                                        time.sleep(0.1)  # 最小等待
+                                        return True
+                                    except:
+                                        self.driver.execute_script("arguments[0].click();", element)
+                                        print("  JavaScript点击京东评价标签成功")
+                                        time.sleep(0.1)  # 最小等待
+                                        return True
+                    except Exception as e:
+                        continue
+                
+                # 京东如果没有找到标签，直接滚动到评论区域
+                print("  未找到京东评价标签，尝试滚动到评论区域...")
+                self.driver.execute_script("window.scrollTo(0, 800);")
+                time.sleep(0.1)  # 最小等待
+                return True
+            
+            # ========== 淘宝/天猫 2025新版标签选择器 ==========
+            # 快速等待页面稳定
+            print("  等待页面稳定...")
+            time.sleep(0.05)  # 最小等待50ms
+            
+            # 快速滚动查找标签区域
+            print("  滚动查找标签区域...")
+            tab_found = False
+            for scroll_pos in [600, 1000]:  # 减少到2个位置
+                self.driver.execute_script(f"window.scrollTo(0, {scroll_pos});")
+                time.sleep(0.05)  # 最小等待50ms
+                
+                # 检查是否找到标签
+                tab_elements = self.driver.find_elements(By.CSS_SELECTOR, '.tabTitleItem--z4AoobEz, [class*="tabTitleItem"]')
+                if tab_elements:
+                    print(f"  在位置 {scroll_pos}px 找到标签区域")
+                    tab_found = True
+                    break
+            
+            if not tab_found:
+                print("  警告: 未找到标签区域，将继续尝试...")
+            
+            # 淘宝2025新版标签选择器（增强版）
+            tb2025_selectors = [
+                # 通过文本内容精确查找
+                ("xpath", "//span[contains(@class, 'tabTitle') and contains(text(), '用户评价')]"),
+                ("xpath", "//div[contains(@class, 'tabTitleItem')]//span[contains(text(), '用户评价')]"),
+                ("xpath", "//*[contains(@class, 'tabTitleItem')]//*[contains(text(), '用户评价')]"),
+                # 通过class名查找
+                ("css", ".tabTitleItem--z4AoobEz:first-child"),
+                ("css", ".tabTitleItem--z4AoobEz:not(.isActive--rYriMk4s):first-child"),
+                ("css", "[class*='tabTitleItem']:first-child"),
+                # 更通用的选择器
+                ("xpath", "//div[contains(@class, 'tabTitleList')]//div[contains(@class, 'tabTitleItem')][1]"),
+                ("xpath", "//div[contains(@class, 'TitleTabs')]//div[contains(@class, 'tabTitleItem')][1]"),
+            ]
+            
+            for by_type, selector in tb2025_selectors:
+                try:
+                    if by_type == "xpath":
+                        elements = self.driver.find_elements(By.XPATH, selector)
+                    else:
+                        elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    
+                    for element in elements:
+                        if element.is_displayed():
+                            text = element.text.strip() if element.text else ""
+                            print(f"  找到评价标签: '{text}'")
+                            
+                            # 滚动到元素可见
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                            time.sleep(0.2)  # 减少到0.2秒
+                            
+                            # 尝试点击
+                            try:
+                                element.click()
+                                print("  ✓ 点击评价标签成功")
+                                time.sleep(0.3)  # 减少到0.3秒
+                                return True
+                            except Exception as click_err:
+                                print(f"  普通点击失败，尝试JavaScript点击: {click_err}")
+                                try:
+                                    self.driver.execute_script("arguments[0].click();", element)
+                                    print("  ✓ JavaScript点击评价标签成功")
+                                    time.sleep(0.3)  # 减少到0.3秒
+                                    return True
+                                except Exception as js_err:
+                                    print(f"  JavaScript点击也失败: {js_err}")
+                                    continue
+                except Exception as e:
+                    continue
+            
+            # 备用方法1：通过JavaScript直接查找并点击
+            try:
+                print("  尝试通过JavaScript查找评价标签...")
+                result = self.driver.execute_script("""
+                    // 淘宝2025新版标签查找 - 多种方式
+                    var selectors = [
+                        '.tabTitleItem--z4AoobEz',
+                        '[class*="tabTitleItem"]',
+                        '.tabTitleList--H7QVgtLH > div',
+                        '[class*="tabTitleList"] > [class*="tabTitleItem"]'
+                    ];
+                    
+                    for (var s = 0; s < selectors.length; s++) {
+                        var tabItems = document.querySelectorAll(selectors[s]);
+                        for (var i = 0; i < tabItems.length; i++) {
+                            var tab = tabItems[i];
+                            var text = tab.textContent || tab.innerText || '';
+                            if (text.includes('用户评价')) {
+                                // 检查是否已经激活
+                                var className = tab.className || '';
+                                if (!className.includes('isActive') && !className.includes('active')) {
+                                    tab.click();
+                                    return 'Clicked tab: ' + text;
+                                } else {
+                                    return 'Tab already active: ' + text;
+                                }
+                            }
+                        }
+                    }
+                    
+                    // 如果没有找到，查找任何包含"用户评价"的元素
+                    var allElements = document.querySelectorAll('span, div');
+                    for (var i = 0; i < allElements.length; i++) {
+                        var el = allElements[i];
+                        var text = el.textContent || el.innerText || '';
+                        if (text.trim() === '用户评价') {
+                            el.click();
+                            return 'Clicked element: ' + text;
+                        }
+                    }
+                    return null;
+                """)
+                if result:
+                    print(f"  ✓ JavaScript点击成功: {result}")
+                    time.sleep(0.3)  # 减少到0.3秒
+                    return True
+            except Exception as e:
+                print(f"  JavaScript点击失败: {e}")
+            
+            # 备用方法2：模拟键盘Tab键切换到用户评价标签
+            try:
+                print("  尝试通过Tab键切换到评价标签...")
+                # 先点击标签列表区域获得焦点
+                tab_list = self.driver.find_element(By.CSS_SELECTOR, ".tabTitleList--H7QVgtLH, [class*='tabTitleList']")
+                if tab_list:
+                    tab_list.click()
+                    time.sleep(1)
+                    # 发送Tab键
+                    from selenium.webdriver.common.keys import Keys
+                    tab_list.send_keys(Keys.TAB)
+                    time.sleep(1)
+                    tab_list.send_keys(Keys.ENTER)
+                    print("  ✓ 通过Tab键切换标签")
+                    time.sleep(2)
+                    return True
+            except Exception as e:
+                print(f"  Tab键切换失败: {e}")
+            
+            # 备用方法3：尝试通过URL直接跳转到评价区域
+            current_url = self.driver.current_url
+            if 'item.taobao.com' in current_url or 'detail.tmall.com' in current_url:
+                print("  尝试通过URL跳转...")
+                comment_url = current_url.split('#')[0] + '#detail'
+                try:
+                    self.driver.get(comment_url)
+                    time.sleep(2)
+                    self.driver.execute_script("window.scrollTo(0, 600);")  # 滚动到评价区域大致位置
+                    time.sleep(1)
+                    return True
+                except:
+                    pass
+            
+            print("  未能找到评价标签，但继续尝试提取...")
+            return True
+            
+        except Exception as e:
+            print(f"  点击评论标签失败: {e}")
+            return True
+    
+    def _click_show_all_comments(self):
+        """
+        点击"查看全部评价"按钮，跳转到完整评论页面 - 增强版
+        淘宝2025新版在商品详情页只显示部分评论，需要点击此按钮查看全部
+        
+        修复：改进滚动逻辑，确保按钮可见
+        修复：增强按钮查找逻辑
+        """
+        try:
+            print("  正在查找'查看全部评价'按钮...")
+            
+            # 检测当前平台
+            current_url = self.driver.current_url
+            is_jd = 'jd.com' in current_url
+            is_taobao = 'taobao.com' in current_url or 'tmall.com' in current_url
+            
+            # 首先确保我们在用户评价标签页
+            print("  等待评论区域加载...")
+            time.sleep(0.3)  # 减少到0.3秒
+            
+            # 快速滚动查找"查看全部评价"按钮
+            print("  滚动查找按钮...")
+            button_found = False
+            
+            # 快速滚动到评论区域（减少位置和等待时间）
+            for scroll_pos in [1000, 1600]:  # 2个位置
+                self.driver.execute_script(f"window.scrollTo(0, {scroll_pos});")
+                time.sleep(0.1)  # 减少到0.1秒
+                
+                # 检查是否找到按钮
+                page_source = self.driver.page_source
+                if '查看全部' in page_source or '全部评价' in page_source:
+                    print(f"  在位置 {scroll_pos}px 附近找到按钮文本")
+                    button_found = True
+                    break
+            
+            if not button_found:
+                print("  警告: 未找到按钮文本，继续尝试...")
+            
+            # 快速滚动到底部
+            print("  继续滚动到页面底部...")
+            for _ in range(2):
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.8);")
+                time.sleep(0.1)  # 减少到0.1秒
+            
+            # 京东平台特殊处理：直接滚动到评价区域并返回成功
+            if is_jd:
+                print("  【京东】滚动到评价区域...")
+                self.driver.execute_script("window.scrollTo(0, 800);")
+                time.sleep(0.1)  # 最小等待
+                # 京东通常在商品页面就可以直接提取评论，不需要跳转
+                return True
+            
+            # 设置页面加载超时，防止卡死（默认30秒，这里设为15秒）
+            try:
+                self.driver.set_page_load_timeout(15)
+            except:
+                pass
+            
+            # 方法1: 使用精确类名查找（淘宝2025新版）
+            show_button_selectors = [
+                ('css', '.ShowButton--fMu7HZNs'),
+                ('css', '.footer--gVLORU06 .ShowButton--fMu7HZNs'),
+                ('css', 'div[class*="ShowButton--"]'),
+                ('css', '[class*="ShowButton"]'),
+                ('xpath', '//div[contains(@class, "ShowButton")]'),
+                ('xpath', '//div[contains(@class, "footer")]//div[contains(@class, "ShowButton")]'),
+                ('xpath', '//div[contains(text(), "查看全部评价")]'),
+                ('xpath', '//div[contains(text(), "全部评价")]'),
+                ('xpath', '//span[contains(text(), "查看全部评价")]'),
+                ('xpath', '//span[contains(text(), "全部评价")]'),
+                ('xpath', '//*[contains(@class, "Comments")]//div[contains(text(), "查看")]'),
+                ('xpath', '//*[contains(@class, "Comments")]//*[contains(text(), "全部评价")]'),
+            ]
+            
+            for by_type, selector in show_button_selectors:
+                try:
+                    if by_type == 'xpath':
+                        elements = self.driver.find_elements(By.XPATH, selector)
+                    else:
+                        elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    
+                    for element in elements:
+                        if element.is_displayed():
+                            text = element.text.strip() if element.text else ""
+                            # 检查是否包含相关文字
+                            if any(keyword in text for keyword in ['查看全部', '全部评价', '查看评价']):
+                                print(f"  找到'查看全部评价'按钮: '{text}'")
+                                
+                                # 滚动到按钮位置
+                                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                                time.sleep(0.2)  # 优化：减少到0.2秒
+                                
+                                # 点击按钮 - 直接使用JavaScript点击，避免element.click()阻塞等待页面加载
+                                try:
+                                    print("  使用JavaScript点击按钮...")
+                                    
+                                    # 记录点击前的URL和页面内容特征
+                                    original_url = self.driver.current_url
+                                    original_page_hash = self.driver.execute_script("return document.body.innerHTML.length;")
+                                    
+                                    self.driver.execute_script("arguments[0].click();", element)
+                                    print("  ✓ JavaScript点击'查看全部评价'按钮成功")
+                                    
+                                    # 动态检测页面跳转，最多等待0.5秒（最小等待）
+                                    print("  等待页面跳转...")
+                                    max_wait = 0.5  # 优化：减少最大等待时间到0.5秒
+                                    wait_start = time.time()
+                                    navigation_success = False
+                                    last_log_time = time.time()
+                                    check_count = 0
+                                    
+                                    while time.time() - wait_start < max_wait:
+                                        check_count += 1
+                                        try:
+                                            current_url = self.driver.current_url
+                                            elapsed = int(time.time() - wait_start)
+                                            
+                                            # 每0.2秒打印一次进度
+                                            if time.time() - last_log_time >= 0.2:
+                                                print(f"  等待跳转中... {elapsed}/{max_wait}秒")
+                                                last_log_time = time.time()
+                                            
+                                            # 检测是否已跳转到评价页面（支持淘宝、天猫、京东）
+                                            if 'rate.taobao.com' in current_url or 'rate.tmall.com' in current_url:
+                                                print(f"  ✓ 已跳转到评价页面: {current_url}")
+                                                time.sleep(0.05)  # 优化：减少到0.05秒
+                                                navigation_success = True
+                                                break
+                                            
+                                            # 检测URL是否发生变化（可能是其他形式的跳转）
+                                            if current_url != original_url:
+                                                print(f"  检测到页面跳转")
+                                                # 检查新页面是否是评价相关页面
+                                                if 'rate' in current_url or 'comment' in current_url:
+                                                    print(f"  ✓ 已跳转到评价相关页面")
+                                                    time.sleep(0.05)  # 优化：减少到0.05秒
+                                                    navigation_success = True
+                                                    break
+                                                
+                                                # 如果URL变化了但不是评价页面，快速检查是否有评价内容
+                                                has_content = self.driver.execute_script("""
+                                                    return document.querySelector('[class*=\"Comment\"], [class*=\"rate\"], [class*=\"comment\"]') !== null;
+                                                """)
+                                                if has_content:
+                                                    print(f"  ✓ 页面已加载评价内容")
+                                                    navigation_success = True
+                                                    break
+                                        except Exception as url_err:
+                                            # 如果获取URL失败（页面正在跳转），继续等待
+                                            pass
+                                        
+                                        # 检测页面内容是否发生变化（即使没有URL变化）
+                                        try:
+                                            current_page_hash = self.driver.execute_script("return document.body.innerHTML.length;")
+                                            if abs(current_page_hash - original_page_hash) > 200:  # 优化：降低阈值到200
+                                                # 快速检查是否有评价内容
+                                                has_rate_content = self.driver.execute_script("""
+                                                    return document.querySelector('.rate-item, .rate-grid, [class*=\"rate\"], [class*=\"comment\"]') !== null;
+                                                """)
+                                                if has_rate_content:
+                                                    print(f"  ✓ 页面已加载评价内容")
+                                                    navigation_success = True
+                                                    break
+                                        except:
+                                            pass
+                                        
+                                        time.sleep(0.02)  # 优化：更快的检测间隔（20ms）
+                                    
+                                    if navigation_success:
+                                        return True
+                                    
+                                    # 检查是否出现登录框或验证码
+                                    if self._check_for_blocking_dialog():
+                                        print("  【警告】检测到登录框或验证码，无法继续")
+                                        return False
+                                    
+                                    print("  页面未跳转到评价页面，将尝试备用方案...")
+                                    # 尝试直接构造评价页面URL作为备用方案
+                                    return self._try_direct_rate_page_navigation()
+                                    
+                                except Exception as click_err:
+                                    print(f"  点击按钮失败: {click_err}")
+                                    continue
+                except Exception as e:
+                    continue
+            
+            # 方法2: 通过JavaScript直接查找并点击 - 增强版
+            try:
+                print("  尝试通过JavaScript查找'查看全部评价'...")
+                result = self.driver.execute_script("""
+                    // 方法1: 查找包含"查看全部评价"的元素
+                    var allElements = document.querySelectorAll('div, span, a, button');
+                    for (var i = 0; i < allElements.length; i++) {
+                        var el = allElements[i];
+                        var text = el.textContent || el.innerText || '';
+                        if (text.includes('查看全部评价') || (text.includes('全部评价') && text.includes('查看'))) {
+                            // 确保元素可见且可点击
+                            var rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight) {
+                                el.click();
+                                return 'Clicked visible element: ' + text;
+                            }
+                            if (el.offsetParent !== null) {
+                                el.click();
+                                return 'Clicked: ' + text;
+                            }
+                        }
+                    }
+                    
+                    // 方法2: 查找footer区域内的ShowButton
+                    var footers = document.querySelectorAll('[class*="footer"], [class*="Footer"]');
+                    for (var i = 0; i < footers.length; i++) {
+                        var footer = footers[i];
+                        var buttons = footer.querySelectorAll('[class*="ShowButton"], div, span');
+                        for (var j = 0; j < buttons.length; j++) {
+                            var btn = buttons[j];
+                            var text = btn.textContent || '';
+                            if (text.includes('查看') && text.includes('评价')) {
+                                btn.click();
+                                return 'Clicked footer button: ' + text;
+                            }
+                        }
+                    }
+                    
+                    // 方法3: 查找Comments区域内的按钮
+                    var commentsSections = document.querySelectorAll('[class*="Comments"], [class*="comments"]');
+                    for (var i = 0; i < commentsSections.length; i++) {
+                        var section = commentsSections[i];
+                        var buttons = section.querySelectorAll('div, span, a');
+                        for (var j = 0; j < buttons.length; j++) {
+                            var btn = buttons[j];
+                            var text = btn.textContent || '';
+                            if (text.includes('查看全部') || text.includes('全部评价')) {
+                                btn.click();
+                                return 'Clicked comments section button: ' + text;
+                            }
+                        }
+                    }
+                    
+                    // 方法4: 查找data-spm-anchor-id包含评价的元素
+                    var spmElements = document.querySelectorAll('[data-spm-anchor-id*="detail"]');
+                    for (var i = 0; i < spmElements.length; i++) {
+                        var el = spmElements[i];
+                        var text = el.textContent || '';
+                        if (text.includes('评价') && text.includes('查看')) {
+                            el.click();
+                            return 'Clicked via spm: ' + text;
+                        }
+                    }
+                    
+                    return null;
+                """)
+                if result:
+                    print(f"  ✓ JavaScript点击成功: {result}")
+                    
+                    # 动态检测页面跳转，最多等待2秒（优化后）
+                    print("  等待页面跳转...")
+                    max_wait = 2  # 优化：减少等待时间到2秒
+                    wait_start = time.time()
+                    navigation_success = False
+                    original_url = self.driver.current_url
+                    
+                    while time.time() - wait_start < max_wait:
+                        try:
+                            current_url = self.driver.current_url
+                            if 'rate.taobao.com' in current_url or 'rate.tmall.com' in current_url:
+                                print(f"  ✓ 已跳转到评价页面: {current_url}")
+                                time.sleep(0.1)  # 减少到0.1秒
+                                navigation_success = True
+                                break
+                            # 检测URL是否发生变化
+                            if current_url != original_url and ('rate' in current_url or 'comment' in current_url):
+                                print(f"  ✓ 已跳转到评价相关页面: {current_url}")
+                                time.sleep(0.1)  # 减少到0.1秒
+                                navigation_success = True
+                                break
+                        except:
+                            pass
+                        time.sleep(0.02)  # 添加短暂休眠避免CPU占用过高
+                    
+                    if navigation_success:
+                        return True
+                    
+                    # 检查是否出现登录框或验证码
+                    if self._check_for_blocking_dialog():
+                        print("  【警告】检测到登录框或验证码，无法继续")
+                        return False
+                    
+                    print("  页面未跳转，将尝试备用方案...")
+                    # 尝试直接构造评价页面URL作为备用方案
+                    return self._try_direct_rate_page_navigation()
+            except Exception as e:
+                print(f"  JavaScript查找失败: {e}")
+            
+            # 方法3: 如果找不到按钮，尝试备用方案
+            print("  未找到'查看全部评价'按钮，尝试备用方案...")
+            return self._try_direct_rate_page_navigation()
+            
+        except Exception as e:
+            print(f"  点击'查看全部评价'按钮时出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    def _try_direct_rate_page_navigation(self):
+        """
+        备用方案：直接构造评价页面URL并跳转
+        当点击按钮无法跳转到评价页面时使用
+        修复：添加对京东的支持
+        """
+        try:
+            print("  [备用方案] 尝试直接构造评价页面URL...")
+            current_url = self.driver.current_url
+            
+            # 检测平台
+            is_jd = 'jd.com' in current_url
+            is_tmall = 'tmall.com' in current_url
+            is_taobao = 'taobao.com' in current_url
+            
+            # 京东平台：直接在商品页面提取评论，不需要跳转
+            if is_jd:
+                print("  [京东] 在商品页面直接提取评论，无需跳转")
+                # 滚动到评价区域
+                self.driver.execute_script("window.scrollTo(0, 800);")
+                time.sleep(0.5)  # 减少到0.5秒
+                return True
+            
+            # 提取商品ID
+            import re
+            item_id_match = re.search(r'id=(\d+)', current_url)
+            if not item_id_match:
+                # 尝试其他格式的商品ID
+                item_id_match = re.search(r'/(\d{8,})', current_url)
+            
+            if item_id_match:
+                item_id = item_id_match.group(1)
+                
+                # 构造评价页面URL - 使用多种可能的URL格式
+                rate_urls = []
+                if is_tmall:
+                    rate_urls = [
+                        f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId=0&order=3',
+                        f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}',
+                    ]
+                elif is_taobao:
+                    rate_urls = [
+                        f'https://rate.taobao.com/detailCommon.htm?auctionNumId={item_id}',
+                        f'https://rate.taobao.com/user-rate-.htm?auctionNumId={item_id}',
+                    ]
+                
+                # 尝试每个URL
+                for rate_url in rate_urls:
+                    try:
+                        print(f"  尝试跳转到: {rate_url}")
+                        
+                        # 设置较短的页面加载超时，避免卡死
+                        self.driver.set_page_load_timeout(5)  # 减少到5秒
+                        
+                        # 在新标签页打开评价页面（避免当前页面卡住）
+                        self.driver.execute_script(f"window.open('{rate_url}', '_blank');")
+                        time.sleep(0.5)  # 减少到0.5秒
+                        
+                        # 切换到新标签页
+                        self.driver.switch_to.window(self.driver.window_handles[-1])
+                        time.sleep(0.3)  # 减少到0.3秒
+                        
+                        # 检查是否成功加载
+                        new_url = self.driver.current_url
+                        if 'rate' in new_url:
+                            print(f"  ✓ 已成功跳转到评价页面: {new_url}")
+                            # 关闭原来的标签页
+                            if len(self.driver.window_handles) > 1:
+                                self.driver.switch_to.window(self.driver.window_handles[0])
+                                self.driver.close()
+                                self.driver.switch_to.window(self.driver.window_handles[-1])
+                            return True
+                        else:
+                            # 关闭失败的标签页
+                            self.driver.close()
+                            self.driver.switch_to.window(self.driver.window_handles[0])
+                            
+                    except Exception as url_err:
+                        print(f"  该URL尝试失败: {url_err}")
+                        # 确保回到主标签页
+                        if len(self.driver.window_handles) > 1:
+                            try:
+                                self.driver.switch_to.window(self.driver.window_handles[0])
+                            except:
+                                pass
+                        continue
+                
+                print("  [备用方案] 所有URL尝试均失败")
+            else:
+                print("  [备用方案] 无法提取商品ID")
+                
+        except Exception as e:
+            print(f"  [备用方案] 执行失败: {e}")
+        
+        print("  备用方案也失败，继续在当前页面提取")
+        return False
+    
+    def _check_jd_comment_section(self):
+        """检查京东页面是否有评价区域"""
+        try:
+            has_comment_section = self.driver.execute_script("""
+                var commentSection = document.querySelector('#comment, [data-anchor="comment"], .comment-wrap, .J-comment-wrap');
+                var commentItems = document.querySelectorAll('.comment-item, .comment-con, [class*="comment-item"]');
+                return commentSection !== null || commentItems.length > 0;
+            """)
+            return has_comment_section
+        except:
+            return False
+    
+    def _extract_comments(self, product_name, item_id):
+        """提取当前页面的评论"""
+        comments = []
+        
+        # 快速等待页面加载
+        time.sleep(0.05)  # 最小等待50ms
+        
+        # 检查当前是否在评价页面（支持淘宝、天猫、京东）
+        current_url = self.driver.current_url
+        is_jd = 'jd.com' in current_url
+        is_rate_page = ('rate.taobao.com' in current_url or 
+                       'rate.tmall.com' in current_url or
+                       (is_jd and ('#comment' in current_url or 
+                                  self._check_jd_comment_section())))
+        
+        if is_rate_page:
+            print("  检测到在评价详情页面，使用专用提取方法...")
+            # 在评价页面短暂等待
+            time.sleep(0.05)  # 最小等待50ms
+            # 快速滚动加载更多评论
+            print("  滚动加载更多评论...")
+            for i in range(2):  # 保持2次
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                time.sleep(0.05)  # 最小等待50ms
+        else:
+            # 先尝试滚动到评论区
+            try:
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.6);")
+                time.sleep(0.05)  # 最小等待50ms
+                # 再次滚动到底部
+                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.8);")
+                time.sleep(0.05)  # 最小等待50ms
+            except:
+                pass
+        
+        # 调试：保存页面截图和HTML（方便排查问题）
+        self._debug_save_page(item_id)
+        
+        # 【方案一】如果在完整评价页面，优先使用专用DOM提取方法（更可靠）
+        if is_rate_page:
+            print("  在完整评价页面，优先使用专用DOM提取方法...")
+            comments = self._extract_comments_from_rate_page(product_name, item_id)
+            if comments and len(comments) >= 3:
+                print(f"  ✓ 从评价页面提取 {len(comments)} 条评论")
+                return comments
+            elif comments:
+                print(f"  从评价页面提取到 {len(comments)} 条评论，尝试补充提取...")
+        
+        # 【方案二】尝试从页面JSON数据中提取评论（淘宝2025新版）
+        print("  尝试从JSON数据提取评论...")
+        json_comments = self._extract_comments_from_json(product_name, item_id)
+        
+        if json_comments:
+            print(f"  ✓ 从JSON数据成功提取 {len(json_comments)} 条评论")
+            # 如果在评价页面，合并JSON提取和DOM提取的结果
+            if is_rate_page and comments:
+                existing_contents = {c['content'] for c in comments}
+                for c in json_comments:
+                    if c['content'] not in existing_contents:
+                        comments.append(c)
+                        existing_contents.add(c['content'])
+                print(f"  合并后共 {len(comments)} 条评论")
+            else:
+                comments = json_comments
+            
+            # 如果获取到足够多的评论（>=5条），直接返回
+            if len(comments) >= 5:
+                return comments
+            else:
+                print(f"  评论数量较少({len(comments)}条)，尝试DOM提取补充...")
+        
+        # 【方案三】如果在完整评价页面且上面方法获取不足，再次尝试专用方法
+        if is_rate_page:
+            print("  再次尝试评价页面专用提取方法...")
+            rate_comments = self._extract_comments_from_rate_page(product_name, item_id)
+            if rate_comments:
+                if not comments:
+                    comments = rate_comments
+                else:
+                    # 合并去重
+                    existing_contents = {c['content'] for c in comments}
+                    for c in rate_comments:
+                        if c['content'] not in existing_contents:
+                            comments.append(c)
+                            existing_contents.add(c['content'])
+                print(f"  ✓ 从评价页面共提取 {len(comments)} 条评论")
+                if len(comments) >= 3:
+                    return comments
+        
+        # 【方案三】如果JSON提取失败，尝试使用DOM选择器提取
+        print("  JSON提取未找到评论，尝试DOM选择器...")
+        comments = self._extract_comments_precise(product_name, item_id)
+        
+        if comments:
+            print(f"  ✓ 从DOM选择器成功提取 {len(comments)} 条评论")
+            return comments
+        
+        # 如果精确方法没找到，尝试备用方法
+        print("  精确提取未找到评论，尝试备用方法...")
+        comments = self._extract_comments_fallback(product_name, item_id)
+        
+        if comments:
+            print(f"  ✓ 从备用方法成功提取 {len(comments)} 条评论")
+        else:
+            print("  ✗ 所有方法都未能提取到评论")
+        
+        return comments
+    
+    def _extract_comments_from_rate_page(self, product_name, item_id):
+        """
+        从完整评价页面（rate.taobao.com/rate.tmall.com）提取评论
+        这个页面结构与商品详情页不同，需要特殊处理
+        """
+        comments = []
+        
+        try:
+            # 等待评论加载
+            time.sleep(0.05)  # 最小等待50ms
+            
+            # 快速滚动加载评论
+            print("  评价页面：快速滚动加载评论...")
+            last_height = 0
+            scroll_start_time = time.time()
+            max_scroll_time = 0.3  # 减少到0.3秒
+            no_change_count = 0
+            
+            for scroll in range(2):  # 保持2次滚动
+                # 检查是否超时
+                if time.time() - scroll_start_time > max_scroll_time:
+                    print(f"  滚动加载超时，停止")
+                    break
+                
+                # 检查是否有阻断弹窗
+                try:
+                    if self._check_for_blocking_dialog():
+                        print("  【警告】检测到登录框或验证码，停止滚动")
+                        break
+                except:
+                    pass
+                
+                # 执行滚动
+                try:
+                    self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                except:
+                    break
+                
+                time.sleep(0.03)  # 最小等待30ms
+                
+                # 快速检查页面高度
+                try:
+                    new_height = self.driver.execute_script("return document.body.scrollHeight;")
+                    if new_height == last_height:
+                        no_change_count += 1
+                        if no_change_count >= 1:
+                            break
+                    else:
+                        no_change_count = 0
+                        last_height = new_height
+                except:
+                    break
+            
+            # 方法1: 使用JavaScript提取评价页面的评论
+            script = """
+            (function() {
+                var results = [];
+                
+                // 严格排除的关键词
+                var strictExclude = [
+                    '登录', '注册', '购物车', '收藏夹', '我的订单', '我的淘宝',
+                    '立即购买', '加入购物车', '确认收货', '淘宝网', '淘宝',
+                    '天猫', '返回顶部', '上一页', '下一页', '页码'
+                ];
+                
+                // 方法1: 通过常见的评价class查找 - 增强版
+                var selectors = [
+                    // rate.taobao.com 专用选择器
+                    '.rate-item', '.rate-list-item', '[class*="rate-item"]',
+                    '.rate-grid tr', '.rate-grid-column',
+                    // rate.tmall.com 专用选择器
+                    '.tm-rate-item', '[class*="tm-rate"]',
+                    // 通用评论选择器
+                    '.comment-item', '[class*="comment-item"]',
+                    '[class*="RateItem"]', '[class*="CommentItem"]',
+                    // 淘宝2025新版在评价页面的可能选择器
+                    '[class*="Comment--"]', '[class*="content--"]',
+                    // 通过data-spm查找评价相关元素
+                    '[data-spm*="rate"]'
+                ];
+                
+                selectors.forEach(function(selector) {
+                    var elems = document.querySelectorAll(selector);
+                    elems.forEach(function(el) {
+                        var text = (el.innerText || '').trim();
+                        // 评价通常包含日期和用户信息
+                        if (text.length >= 10 && text.length <= 800 && 
+                            (text.includes('20') || /\d{4}[-/]\d{2}/.test(text))) {
+                            // 过滤掉包含排除词的
+                            var hasExclude = strictExclude.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (!hasExclude) {
+                                // 尝试提取纯评论内容（去除用户信息）
+                                var lines = text.split('\\n').filter(function(l) { return l.trim(); });
+                                var content = '';
+                                for (var i = 0; i < lines.length; i++) {
+                                    var line = lines[i].trim();
+                                    // 跳过日期行、用户行、标签行
+                                    if (/^20\d{2}[-/]/.test(line)) continue;
+                                    if (line.length < 5) continue;
+                                    if (line.includes('：') && line.length < 20) continue;
+                                    // 找到评论内容
+                                    if (line.length >= 5 && !strictExclude.some(function(kw) { return line.includes(kw); })) {
+                                        content = line;
+                                        break;
+                                    }
+                                }
+                                if (content && !results.some(function(r) { return r.text === content; })) {
+                                    results.push({text: content, source: 'selector:' + selector});
+                                }
+                            }
+                        }
+                    });
+                });
+                
+                // 方法2: 通过表格行提取（rate.taobao.com常用表格布局）
+                var tableRows = document.querySelectorAll('.rate-grid tr, .rate-list tr, table tr');
+                tableRows.forEach(function(row) {
+                    var cells = row.querySelectorAll('td');
+                    if (cells.length >= 2) {
+                        // 通常评论在第二个或第三个单元格
+                        for (var i = 1; i < cells.length && i < 4; i++) {
+                            var text = cells[i].innerText.trim();
+                            if (text.length >= 10 && text.length <= 500 && 
+                                !strictExclude.some(function(kw) { return text.indexOf(kw) !== -1; })) {
+                                // 检查是否包含日期
+                                if (/20\d{2}/.test(row.innerText)) {
+                                    if (!results.some(function(r) { return r.text === text; })) {
+                                        results.push({text: text, source: 'table-row'});
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                
+                // 方法3: 通过段落查找
+                var paragraphs = document.querySelectorAll('p, div > span, .content, [class*="content"]');
+                paragraphs.forEach(function(p) {
+                    var text = (p.innerText || '').trim();
+                    // 中文评论特征
+                    var chineseChars = (text.match(/[\\u4e00-\\u9fa5]/g) || []).length;
+                    if (chineseChars > 10 && text.length >= 15 && text.length <= 300) {
+                        var hasExclude = strictExclude.some(function(kw) {
+                            return text.indexOf(kw) !== -1;
+                        });
+                        if (!hasExclude && !results.some(function(r) { return r.text === text; })) {
+                            results.push({text: text, source: 'paragraph'});
+                        }
+                    }
+                });
+                
+                // 方法4: 查找包含评价关键词的文本
+                var commentKeywords = ['不错', '很好', '满意', '喜欢', '质量', '发货', '物流', '包装', '服务', '宝贝', '收到', '购买'];
+                var allDivs = document.querySelectorAll('div, p');
+                allDivs.forEach(function(div) {
+                    var text = div.innerText || '';
+                    if (text.length > 15 && text.length < 400) {
+                        var hasKeyword = commentKeywords.some(function(kw) {
+                            return text.indexOf(kw) !== -1;
+                        });
+                        if (hasKeyword) {
+                            var hasExclude = strictExclude.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (!hasExclude && !results.some(function(r) { return r.text === text; })) {
+                                results.push({text: text, source: 'keyword'});
+                            }
+                        }
+                    }
+                });
+                
+                // 过滤和去重
+                var seen = {};
+                var filteredResults = [];
+                results.forEach(function(item) {
+                    var text = item.text;
+                    if (text.length < 5 || text.length > 800) return;
+                    if (!seen[text]) {
+                        seen[text] = true;
+                        filteredResults.push(text);
+                    }
+                });
+                
+                return filteredResults.slice(0, 200);  // 最多返回200条
+            })();
+            """
+            
+            results = self.driver.execute_script(script)
+            
+            if results:
+                print(f"  从评价页面JavaScript提取到 {len(results)} 条候选评论")
+                for text in results:
+                    if self._is_valid_comment(text, product_name):
+                        comments.append({
+                            'product_id': item_id,
+                            'product_name': product_name,
+                            'content': text,
+                            'rating': None,
+                            'review_time': None,
+                            'source': 'taobao_crawler'
+                        })
+                print(f"  验证后剩余 {len(comments)} 条有效评论")
+            else:
+                print("  JavaScript提取未找到评论")
+                
+        except Exception as e:
+            print(f"  从评价页面提取评论出错: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        return comments
+    
+    def _extract_comments_from_json(self, product_name, item_id):
+        """
+        从页面JSON数据中提取评论（淘宝2025新版）
+        淘宝2025新版将评论数据以JSON格式嵌入在页面script中
+        """
+        comments = []
+        
+        try:
+            # 获取页面源码
+            page_source = self.driver.page_source
+            
+            # 方法1: 提取 rateVO 对象（淘宝2025新版评论数据结构）
+            # 格式: "rateVO":{"totalCount":"2000+","group":{"items":[...]}}
+            rate_patterns = [
+                r'"rateVO":(\{[^}]*"group"[^}]*\{[^}]*"items"[^}]*\}\s*\})',
+                r'"rateVO":(\{[^}]*"totalCount"[^}]*"group"[^}]*\})',
+            ]
+            
+            for pattern in rate_patterns:
+                rate_match = re.search(pattern, page_source, re.DOTALL)
+                if rate_match:
+                    try:
+                        rate_json_str = rate_match.group(1)
+                        # 修复可能的JSON格式问题
+                        rate_json_str = self._fix_json_string(rate_json_str)
+                        rate_data = json.loads(rate_json_str)
+                        
+                        items = rate_data.get('group', {}).get('items', [])
+                        print(f"  [JSON解析] 找到 {len(items)} 条评论数据")
+                        
+                        for item in items:
+                            content = item.get('content', '').strip()
+                            if not content:
+                                continue
+                            
+                            # 解析时间 - 尝试多个可能的时间字段名
+                            review_time = None
+                            time_fields = ['dateTime', 'rateDate', 'timestamp', 'createTime', 'time', 'date', 'gmtCreate', 'created']
+                            for time_field in time_fields:
+                                time_value = item.get(time_field, '')
+                                if time_value:
+                                    review_time = self._parse_time(str(time_value))
+                                    if review_time:
+                                        break
+                            
+                            # 解析评分（淘宝使用数字表示）
+                            rating = None
+                            # 从多个可能的评分字段推断
+                            rating_fields = ['memberLevel', 'feedback', 'rate', 'star', 'score']
+                            for rating_field in rating_fields:
+                                rating_value = item.get(rating_field)
+                                if rating_value:
+                                    try:
+                                        rating = int(rating_value)
+                                        break
+                                    except:
+                                        pass
+                            
+                            # 构建评论字典
+                            comment = {
+                                'product_id': item_id,
+                                'product_name': product_name,
+                                'content': content,
+                                'rating': rating,
+                                'review_time': review_time,
+                                'source': 'taobao_crawler',
+                                'user_name': item.get('userName', ''),
+                                'sku_info': item.get('skuInfo', ''),
+                                'feed_id': item.get('feedId', ''),
+                            }
+                            
+                            # 验证评论有效性
+                            if self._is_valid_comment(content, product_name):
+                                comments.append(comment)
+                        
+                        if comments:
+                            print(f"  [JSON解析] 成功提取 {len(comments)} 条有效评论")
+                            return comments
+                            
+                    except json.JSONDecodeError as e:
+                        print(f"  [JSON解析] JSON解析失败: {e}")
+                        continue
+                    except Exception as e:
+                        print(f"  [JSON解析] 处理失败: {e}")
+                        continue
+            
+            # 方法2: 尝试提取完整的ICE_APP_CONTEXT数据（淘宝2025新版格式）
+            # 格式: !(function () {var a = window.__ICE_APP_CONTEXT__ || {};var b = {...};...window.__ICE_APP_CONTEXT__=b;})();
+            ice_match = re.search(r'window\.__ICE_APP_CONTEXT__\s*=\s*({.*?});\s*</script>', page_source, re.DOTALL)
+            if not ice_match:
+                # 尝试另一种格式: var b = {...}; window.__ICE_APP_CONTEXT__=b;
+                ice_match = re.search(r'var\s+\w+\s*=\s*({\s*"appData".*?"rateVO".*?});\s*for\s*\(var\s+\w+\s+in', page_source, re.DOTALL)
+            
+            if ice_match:
+                try:
+                    ice_json_str = ice_match.group(1)
+                    ice_json_str = self._fix_json_string(ice_json_str)
+                    ice_data = json.loads(ice_json_str)
+                    
+                    # 从loaderData.home.data.res.componentsVO.rateVO中提取（淘宝2025新版）
+                    loader_data = ice_data.get('loaderData', {})
+                    home_data = loader_data.get('home', {}).get('data', {})
+                    res_data = home_data.get('res', {})
+                    components_vo = res_data.get('componentsVO', {})
+                    rate_vo = components_vo.get('rateVO', {})
+                    
+                    if rate_vo:
+                        items = rate_vo.get('group', {}).get('items', [])
+                        total_count = rate_vo.get('totalCount', '0')
+                        print(f"  [ICE上下文] 总评论数: {total_count}, 当前页面: {len(items)} 条")
+                        
+                        for item in items:
+                            content = item.get('content', '').strip()
+                            if not content:
+                                continue
+                            
+                            # 清理内容中的转义字符
+                            content = content.replace('\\n', ' ').replace('\\t', ' ').replace('\\\\', '\\')
+                            
+                            # 解析时间 - 尝试多个可能的时间字段名
+                            review_time = None
+                            time_fields = ['dateTime', 'rateDate', 'timestamp', 'createTime', 'time', 'date', 'gmtCreate', 'created']
+                            for time_field in time_fields:
+                                time_value = item.get(time_field, '')
+                                if time_value:
+                                    review_time = self._parse_time(str(time_value))
+                                    if review_time:
+                                        break
+                            
+                            comment = {
+                                'product_id': item_id,
+                                'product_name': product_name,
+                                'content': content,
+                                'rating': None,
+                                'review_time': review_time,
+                                'source': 'taobao_crawler',
+                                'user_name': item.get('userName', ''),
+                                'sku_info': item.get('skuInfo', ''),
+                                'feed_id': item.get('feedId', ''),
+                            }
+                            
+                            if self._is_valid_comment(content, product_name):
+                                comments.append(comment)
+                        
+                        if comments:
+                            print(f"  [ICE上下文] 成功提取 {len(comments)} 条有效评论")
+                            return comments
+                            
+                except json.JSONDecodeError as e:
+                    print(f"  [ICE上下文] JSON解析失败: {e}")
+                except Exception as e:
+                    print(f"  [ICE上下文] 提取失败: {e}")
+            
+            # 方法3: 检测是否在完整评论页面（点击"查看全部评价"后的页面）
+            # 完整评论页面可能有不同的JSON结构
+            if 'rate.taobao.com' in self.driver.current_url or 'rate.tmall.com' in self.driver.current_url:
+                print("  [完整评论页] 检测到在完整评论页面")
+                # 在完整评论页面，评论数据可能在不同的script标签中
+                # 尝试查找包含评论数据的JSON
+                full_page_patterns = [
+                    r'window\.__INITIAL_STATE__\s*=\s*({.*?});',
+                    r'window\.__DATA__\s*=\s*({.*?});',
+                    r'"rateList":\s*(\[.*?\])',
+                ]
+                
+                for pattern in full_page_patterns:
+                    try:
+                        match = re.search(pattern, page_source, re.DOTALL)
+                        if match:
+                            json_str = self._fix_json_string(match.group(1))
+                            data = json.loads(json_str)
+                            
+                            # 尝试不同的路径获取评论
+                            rate_list = None
+                            if isinstance(data, dict):
+                                rate_list = data.get('rateList') or data.get('rateDetail', {}).get('rateList')
+                            elif isinstance(data, list):
+                                rate_list = data
+                            
+                            if rate_list:
+                                print(f"  [完整评论页] 找到 {len(rate_list)} 条评论数据")
+                                for item in rate_list:
+                                    content = item.get('content') or item.get('rateContent', '')
+                                    if content:
+                                        content = content.strip()
+                                        
+                                        # 解析时间 - 尝试多个可能的时间字段名
+                                        review_time = None
+                                        time_fields = ['rateDate', 'date', 'dateTime', 'timestamp', 'createTime', 'time', 'gmtCreate', 'created']
+                                        for time_field in time_fields:
+                                            time_value = item.get(time_field)
+                                            if not time_value and time_field == 'rateDate' and 'rate' in item:
+                                                time_value = item.get('rate', {}).get('rateDate')
+                                            if time_value:
+                                                review_time = self._parse_time(str(time_value))
+                                                if review_time:
+                                                    break
+                                        
+                                        # 解析评分
+                                        rating = item.get('score')
+                                        if not rating and 'rate' in item:
+                                            rating = item.get('rate', {}).get('score')
+                                        
+                                        comment = {
+                                            'product_id': item_id,
+                                            'product_name': product_name,
+                                            'content': content,
+                                            'rating': rating,
+                                            'review_time': review_time,
+                                            'source': 'taobao_crawler',
+                                            'user_name': item.get('user', {}).get('nick') or item.get('userName', ''),
+                                        }
+                                        if self._is_valid_comment(content, product_name):
+                                            comments.append(comment)
+                                
+                                if comments:
+                                    print(f"  [完整评论页] 成功提取 {len(comments)} 条有效评论")
+                                    return comments
+                    except Exception as e:
+                        print(f"  [完整评论页] 解析失败: {e}")
+                        continue
+            
+            # 方法4: 通用正则匹配（备用）
+            # 查找所有包含content字段的JSON对象
+            content_pattern = r'"content"\s*:\s*"([^"]{10,500})"[^}]*"userName"'
+            content_matches = re.findall(content_pattern, page_source)
+            
+            if content_matches:
+                print(f"  [通用匹配] 找到 {len(content_matches)} 条候选评论")
+                for content in content_matches:
+                    # 清理转义字符
+                    content = content.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"')
+                    
+                    if self._is_valid_comment(content, product_name):
+                        comments.append({
+                            'product_id': item_id,
+                            'product_name': product_name,
+                            'content': content,
+                            'rating': None,
+                            'review_time': None,
+                            'source': 'taobao_crawler',
+                        })
+                
+                if comments:
+                    print(f"  [通用匹配] 成功提取 {len(comments)} 条有效评论")
+                    return comments
+            
+            return comments
+            
+        except Exception as e:
+            print(f"  [JSON提取] 发生错误: {e}")
+            import traceback
+            traceback.print_exc()
+            return comments
+    
+    def _fix_json_string(self, json_str):
+        """
+        修复从HTML中提取的JSON字符串，处理常见的格式问题
+        """
+        # 处理未闭合的JSON（当后面还有其他内容时）
+        # 计算大括号的平衡
+        open_braces = json_str.count('{')
+        close_braces = json_str.count('}')
+        
+        if open_braces > close_braces:
+            # 需要添加闭合括号
+            json_str += '}' * (open_braces - close_braces)
+        
+        # 处理逗号结尾的问题
+        json_str = re.sub(r',\s*}', '}', json_str)
+        json_str = re.sub(r',\s*\]', ']', json_str)
+        
+        return json_str
+    
+    def _check_for_blocking_dialog(self):
+        """
+        检查是否有登录框、验证码等阻断弹窗
+        返回True表示有阻断弹窗，False表示没有
+        """
+        try:
+            # 检查常见的登录/验证弹窗
+            blocking_selectors = [
+                # 登录框
+                '.login-dialog', '.login-box', '[class*="login"]', '[class*="Login"]',
+                # 验证码
+                '.captcha', '[class*="captcha"]', '[class*="Captcha"]',
+                # 滑块验证
+                '.nc-mask', '[class*="slide"]', '[class*="verify"]', '[class*="Verify"]',
+                # 淘宝特定
+                '.tmall-login', '.taobao-login', '.tb-login',
+                # 二维码登录
+                '.qrcode-login', '[class*="qrcode"]', '[class*="QRCode"]',
+            ]
+            
+            for selector in blocking_selectors:
+                try:
+                    elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    for el in elements:
+                        if el.is_displayed():
+                            text = el.text.strip() if el.text else ""
+                            # 检查是否包含登录/验证相关文字
+                            if any(keyword in text for keyword in ['登录', '验证', '验证码', '扫码', '密码', '账号']):
+                                print(f"  [检测到阻断弹窗] {selector}: {text[:50]}")
+                                return True
+                except:
+                    continue
+            
+            # 检查页面源码中是否有登录提示
+            page_source = self.driver.page_source
+            login_keywords = ['请先登录', '需要登录', '登录后查看', '登录查看']
+            for keyword in login_keywords:
+                if keyword in page_source:
+                    print(f"  [检测到登录提示] 页面包含: {keyword}")
+                    return True
+            
+            return False
+        except Exception as e:
+            print(f"  检查阻断弹窗时出错: {e}")
+            return False
+    
+    def _debug_save_page(self, item_id):
+        """保存页面截图和HTML用于调试"""
+        try:
+            import os
+            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            if not os.path.exists(debug_dir):
+                os.makedirs(debug_dir)
+            
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            
+            # 保存截图
+            screenshot_path = os.path.join(debug_dir, f'screenshot_{item_id}_{timestamp}.png')
+            self.driver.save_screenshot(screenshot_path)
+            print(f"  [调试] 截图已保存: {screenshot_path}")
+            
+            # 保存HTML
+            html_path = os.path.join(debug_dir, f'page_{item_id}_{timestamp}.html')
+            with open(html_path, 'w', encoding='utf-8') as f:
+                f.write(self.driver.page_source)
+            print(f"  [调试] HTML已保存: {html_path}")
+            
+        except Exception as e:
+            print(f"  [调试] 保存调试文件失败: {e}")
+    
+    def _extract_comments_precise(self, product_name, item_id):
+        """精确评论提取方法 - 使用特定的评论选择器"""
+        comments = []
+        
+        # 首先打印调试信息，看看页面中有哪些元素
+        self._debug_print_page_elements()
+        
+        # 淘宝/天猫/京东评论的精确选择器（按优先级排序）
+        precise_selectors = [
+            # 淘宝2025新版评论结构（根据实际HTML分析）
+            {
+                'container': '.Comment--H5QmJwe9, [class*="Comment--"]',
+                'content': '.content--uonoOhaz, [class*="content--"]',
+                'time': '.meta--PLijz6qf, [class*="meta--"], [class*="time--"], [class*="date--"]',
+                'name': '淘宝2025精确版'
+            },
+            # 淘宝2025新版 - 评论列表容器
+            {
+                'container': '.Comments--eCO6Uz4o .Comment--H5QmJwe9',
+                'content': '.content--uonoOhaz',
+                'time': '.meta--PLijz6qf, [class*="meta--"], [class*="time--"], [class*="date--"]',
+                'name': '淘宝2025列表版'
+            },
+            # 淘宝2025新版 - 通用选择器
+            {
+                'container': '[class*="Comments--"] > [class*="Comment--"]',
+                'content': '[class*="content--"]',
+                'time': '[class*="meta--"], [class*="time--"], [class*="date--"], span[class*="time"], div[class*="date"]',
+                'name': '淘宝2025通用版'
+            },
+            # 淘宝2025新版 - 通过data-tabindex="0"（用户评价标签页）
+            {
+                'container': '[data-tabindex="0"] [class*="Comment--"]',
+                'content': '[class*="content--"]',
+                'time': '[class*="meta--"], [class*="time--"], [class*="date--"]',
+                'name': '淘宝2025标签页'
+            },
+            # 淘宝2025新版 - 时间专用选择器
+            {
+                'container': '[class*="Comment--"]',
+                'content': '[class*="content--"]',
+                'time': '[class*="Time"], [class*="time"], .comment-time, .review-time, .rate-date',
+                'name': '淘宝2025时间专用版'
+            },
+            # 京东评论结构 - 最常见
+            {
+                'container': '.comment-item',
+                'content': '.comment-con, .comment-content, p',
+                'time': '.order-info, .comment-date',
+                'name': '京东评论'
+            },
+            # 京东评论新版
+            {
+                'container': '.comments-item',
+                'content': '.comment-content, .comment-text, p',
+                'time': '.comment-date, .time',
+                'name': '京东新版'
+            },
+            # 京东2024/2025新版 - 买家评价区域
+            {
+                'container': '.comment-list .item, .comment-wrap .item',
+                'content': '.comment-con, .comment-content, .content, p',
+                'time': '.comment-time, .time, .date',
+                'name': '京东2024列表'
+            },
+            # 京东新版 - 通过data属性
+            {
+                'container': '[data-tab="detail"] .comment-item, [data-anchor="comment"] .item',
+                'content': '.comment-con, .comment-content',
+                'time': '.order-info',
+                'name': '京东data属性版'
+            },
+            # 京东 - 大家评区域
+            {
+                'container': '.J-comment-list .comment-item, .comment-info',
+                'content': '.comment-content, .comment-con, .content',
+                'time': '.comment-time',
+                'name': '京东大家评'
+            },
+            # 天猫评论结构 - 最常见
+            {
+                'container': '.tm-rate-item',
+                'content': '.tm-rate-content, .tm-rate-text, .tm-rate-bd',
+                'time': '.tm-rate-date',
+                'name': '天猫评论'
+            },
+            # 淘宝旧版评论
+            {
+                'container': '.rate-grid-column, .rate-grid tr',
+                'content': '.rate-grid-bd, .tb-rate-content',
+                'time': '.rate-grid-date',
+                'name': '淘宝旧版'
+            },
+            # 淘宝新版评论结构（2024）
+            {
+                'container': 'div[class*="CommentItem"], div[class*="comment-item"]',
+                'content': 'div[class*="CommentContent"], div[class*="comment-content"], div[class*="content"]',
+                'time': 'span[class*="time"], span[class*="date"]',
+                'name': '淘宝2024新版'
+            },
+        ]
+        
+        for sel in precise_selectors:
+            try:
+                containers = self.driver.find_elements(By.CSS_SELECTOR, sel['container'])
+                if containers and len(containers) > 0:
+                    print(f"  使用 {sel['name']} 选择器，找到 {len(containers)} 个容器")
+                    
+                    for container in containers:
+                        try:
+                            # 获取评论内容
+                            content_elems = container.find_elements(By.CSS_SELECTOR, sel['content'])
+                            
+                            for content_elem in content_elems:
+                                content = content_elem.text.strip()
+                                
+                                # 过滤无效内容
+                                if self._is_valid_comment(content, product_name):
+                                    # 获取时间 - 增强版
+                                    comment_time = None
+                                    time_text = None
+                                    
+                                    # 方法1: 通过时间选择器获取
+                                    try:
+                                        time_elem = container.find_element(By.CSS_SELECTOR, sel['time'])
+                                        time_text = time_elem.text.strip()
+                                        if time_text:
+                                            comment_time = self._parse_time(time_text)
+                                    except:
+                                        pass
+                                    
+                                    # 方法2: 如果时间选择器没找到，从整个容器文本中提取日期
+                                    if not comment_time:
+                                        try:
+                                            container_text = container.text
+                                            # 尝试匹配常见的日期格式
+                                            date_patterns = [
+                                                r'(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)',  # 2024-01-15 或 2024-01-15 12:30:45
+                                                r'(\d{4}\.\d{2}\.\d{2})',  # 2024.01.15
+                                                r'(\d{4}/\d{2}/\d{2})',  # 2024/01/15
+                                                r'(\d{4}年\d{2}月\d{2}日)',  # 2024年01月15日
+                                                r'((?:\d{2}月)?\d{2}日)',  # 01月15日 或 15日
+                                                r'(\d+\s*天前)',  # X天前
+                                                r'(\d+\s*小时前)',  # X小时前
+                                                r'(\d+\s*分钟前)',  # X分钟前
+                                                r'(昨天)',  # 昨天
+                                                r'(刚刚)',  # 刚刚
+                                            ]
+                                            for pattern in date_patterns:
+                                                match = re.search(pattern, container_text)
+                                                if match:
+                                                    time_text = match.group(1)
+                                                    comment_time = self._parse_time(time_text)
+                                                    if comment_time:
+                                                        break
+                                        except:
+                                            pass
+                                    
+                                    # 调试信息：打印时间提取结果
+                                    if comment_time and time_text:
+                                        print(f"    [时间提取] '{time_text}' -> {comment_time.strftime('%Y-%m-%d')}")
+                                    
+                                    # 避免重复
+                                    if not any(c['content'] == content for c in comments):
+                                        comments.append({
+                                            'product_id': item_id,
+                                            'product_name': product_name,
+                                            'content': content,
+                                            'rating': self._extract_rating(container),
+                                            'review_time': comment_time,
+                                            'source': 'taobao_crawler'
+                                        })
+                        except NoSuchElementException:
+                            continue
+                    
+                    if comments:
+                        print(f"  成功提取 {len(comments)} 条有效评论")
+                        return comments
+                        
+            except Exception as e:
+                print(f"  {sel['name']} 选择器出错: {e}")
+                continue
+        
+        return comments
+    
+    def _debug_print_page_elements(self):
+        """打印页面中的关键元素，用于调试"""
+        try:
+            print("\n  [调试] 正在分析页面元素...")
+            
+            # 检测当前平台
+            current_url = self.driver.current_url
+            is_jd = 'jd.com' in current_url
+            is_taobao = 'taobao.com' in current_url or 'tmall.com' in current_url
+            
+            if is_jd:
+                print("  [调试] 检测到京东页面")
+                # 京东特定的检测
+                jd_selectors = [
+                    ('京东评论项 .comment-item', '.comment-item'),
+                    ('京东评论内容 .comment-con', '.comment-con'),
+                    ('京东评论列表 .comment-list', '.comment-list'),
+                    ('京东评论包装 .comment-wrap', '.comment-wrap'),
+                    ('京东评论信息 .comment-info', '.comment-info'),
+                    ('通用comment选择器', '[class*="comment-item"]'),
+                ]
+                
+                found_jd = False
+                for name, sel in jd_selectors:
+                    try:
+                        elems = self.driver.find_elements(By.CSS_SELECTOR, sel)
+                        if elems:
+                            found_jd = True
+                            print(f"  [调试] 找到 {len(elems)} 个元素: {name}")
+                            if elems[0].text:
+                                text = elems[0].text.strip()[:80]
+                                print(f"  [调试]   内容示例: {text}...")
+                    except:
+                        pass
+                
+                if not found_jd:
+                    print("  [调试] 未找到京东评论元素")
+                    
+            elif is_taobao:
+                print("  [调试] 检测到淘宝/天猫页面")
+                # 检查淘宝2025新版标签
+                tab_elements = self.driver.find_elements(By.CSS_SELECTOR, '.tabTitleItem--z4AoobEz, [class*="tabTitleItem--"]')
+                if tab_elements:
+                    print(f"  [调试] 找到 {len(tab_elements)} 个标签页:")
+                    for i, tab in enumerate(tab_elements[:5]):
+                        text = tab.text.strip() if tab.text else ""
+                        is_active = "isActive--" in tab.get_attribute('class') or "isActive" in tab.get_attribute('class')
+                        print(f"    标签 {i+1}: {text} {'[当前激活]' if is_active else ''}")
+                
+                # 检查淘宝2025新版评论
+                tb2025_selectors = [
+                    ('评论容器 .Comments--eCO6Uz4o', '.Comments--eCO6Uz4o'),
+                    ('单条评论 .Comment--H5QmJwe9', '.Comment--H5QmJwe9'),
+                    ('评论内容 .content--uonoOhaz', '.content--uonoOhaz'),
+                    ('通用Comments选择器', '[class*="Comments--"]'),
+                    ('通用Comment选择器', '[class*="Comment--"]'),
+                ]
+                
+                found_comments = False
+                for name, sel in tb2025_selectors:
+                    try:
+                        elems = self.driver.find_elements(By.CSS_SELECTOR, sel)
+                        if elems:
+                            found_comments = True
+                            print(f"  [调试] 找到 {len(elems)} 个元素: {name}")
+                            if elems[0].text:
+                                text = elems[0].text.strip()[:80]
+                                print(f"  [调试]   内容示例: {text}...")
+                    except:
+                        pass
+                
+                if not found_comments:
+                    print("  [调试] 未找到淘宝2025新版评论元素")
+            
+            # 通用检查
+            print(f"  [调试] 当前URL: {current_url}")
+            print(f"  [调试] 页面标题: {self.driver.title}")
+            
+            # 检查是否有评价相关的文本内容
+            try:
+                page_source = self.driver.page_source
+                if '买家评价' in page_source or '用户评价' in page_source:
+                    print("  [调试] 页面包含评价相关文本")
+            except:
+                pass
+            
+        except Exception as e:
+            print(f"  [调试] 打印页面元素出错: {e}")
+    
+    def _extract_comments_fallback(self, product_name, item_id):
+        """备用评论提取方法"""
+        comments = []
+        
+        try:
+            # 使用JavaScript提取评论 - 适配淘宝2025新版和京东
+            is_jd = 'jd.com' in self.driver.current_url
+            
+            if is_jd:
+                # 京东专用的提取脚本
+                script = """
+                (function() {
+                    var results = [];
+                    
+                    // 严格排除的关键词
+                    var strictExclude = [
+                        '登录', '注册', '购物车', '收藏夹', '我的订单',
+                        '立即购买', '加入购物车', '确认收货',
+                        '京东', 'JD', '京东商城',
+                        '企业会员', '一键找同款'
+                    ];
+                    
+                    // 方法1: 通过常见的京东评论class查找
+                    var jdSelectors = [
+                        '.comment-item',
+                        '.comment-con',
+                        '.comment-content',
+                        '.comments-item',
+                        '.J-comment-item',
+                        '.comment-wrap .item',
+                        '.comment-list .item',
+                        '.comment-info .content',
+                        '[class*="comment-item"]',
+                        '[class*="CommentItem"]'
+                    ];
+                    
+                    jdSelectors.forEach(function(selector) {
+                        var elems = document.querySelectorAll(selector);
+                        elems.forEach(function(el) {
+                            var text = (el.innerText || '').trim();
+                            if (text.length >= 10 && text.length <= 500) {
+                                // 过滤掉包含排除词的
+                                var hasExclude = strictExclude.some(function(kw) {
+                                    return text.indexOf(kw) !== -1;
+                                });
+                                if (!hasExclude) {
+                                    results.push({text: text, source: 'jd-selector:' + selector});
+                                }
+                            }
+                        });
+                    });
+                    
+                    // 方法2: 京东新版 - 通过"买家评价"区域查找
+                    var commentSection = document.querySelector('[data-anchor="comment"], #comment, .comment-wrap, .J-comment-wrap');
+                    if (commentSection) {
+                        var allItems = commentSection.querySelectorAll('.item, .comment-item, [class*="comment"]');
+                        allItems.forEach(function(item) {
+                            var text = item.innerText || '';
+                            if (text.length > 20 && text.length < 400) {
+                                var hasExclude = strictExclude.some(function(kw) {
+                                    return text.indexOf(kw) !== -1;
+                                });
+                                if (!hasExclude) {
+                                    results.push({text: text.trim(), source: 'jd-section'});
+                                }
+                            }
+                        });
+                    }
+                    
+                    // 方法3: 通过关键词查找京东评论
+                    var jdKeywords = ['音质清晰', '佩戴舒适', '性价比高', '做工精致', '值得入手', 
+                                      '低音', '高音', '音质', '耳机', '听歌', '游戏'];
+                    var allDivs = document.querySelectorAll('div, p, span');
+                    var seenTexts = {};
+                    allDivs.forEach(function(div) {
+                        var text = div.innerText || '';
+                        if (text.length > 30 && text.length < 300 && !seenTexts[text]) {
+                            var hasKeyword = jdKeywords.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (hasKeyword) {
+                                var hasExclude = strictExclude.some(function(kw) {
+                                    return text.indexOf(kw) !== -1;
+                                });
+                                if (!hasExclude) {
+                                    seenTexts[text] = true;
+                                    results.push({text: text.trim(), source: 'jd-keyword'});
+                                }
+                            }
+                        }
+                    });
+                    
+                    // 方法4: 通过class包含"comment"的元素查找
+                    var commentElems = document.querySelectorAll('[class*="comment"], [class*="Comment"]');
+                    commentElems.forEach(function(el) {
+                        var text = el.innerText || '';
+                        // 京东评论通常包含用户名和星星评分
+                        if (text.length > 20 && text.length < 300 && 
+                            (text.includes('★') || text.includes('星') || /^[^\\n]{2,20}\\n/.test(text))) {
+                            var hasExclude = strictExclude.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (!hasExclude) {
+                                results.push({text: text.trim(), source: 'jd-comment-class'});
+                            }
+                        }
+                    });
+                    
+                    // 过滤和去重
+                    var seen = {};
+                    var filteredResults = [];
+                    results.forEach(function(item) {
+                        var text = item.text;
+                        
+                        // 检查是否包含严格排除关键词
+                        var hasExclude = strictExclude.some(function(kw) {
+                            return text.indexOf(kw) !== -1;
+                        });
+                        if (hasExclude) return;
+                        
+                        // 排除导航文字
+                        if (text.split('/').length > 3) return;
+                        if (text.split('|').length > 3) return;
+                        if (text.split('\\n').length > 10) return; // 排除过长的多行文本
+                        
+                        // 排除过短的
+                        if (text.length < 10) return;
+                        
+                        // 去重
+                        if (!seen[text]) {
+                            seen[text] = true;
+                            filteredResults.push(text);
+                        }
+                    });
+                    
+                    return filteredResults.slice(0, 50);
+                })();
+                """
+            else:
+                # 淘宝专用的提取脚本（原有代码）
+                script = """
+                (function() {
+                    var results = [];
+                    
+                    // 严格排除的关键词（导航、按钮等）
+                    var strictExclude = [
+                        '登录', '注册', '购物车', '收藏夹', '我的淘宝', '卖家中心',
+                        '我的京东', '我的订单', '客户服务',
+                        '宝贝详情', '专柜服务', '猜你喜欢',
+                        '立即购买', '加入购物车', '确认收货',
+                        '淘宝网', '支付宝', '京东', 'JD', '天猫', '淘宝',
+                        '阿里巴巴集团', '增值电信业务经营许可证'
+                    ];
+                    
+                    // 方法1: 通过data-tabindex="0"查找（淘宝2025新版用户评价标签页）
+                    var tab0 = document.querySelector('[data-tabindex="0"]');
+                    if (tab0) {
+                        // 获取所有直接的子div，这些通常是评论项
+                        var children = tab0.querySelectorAll(':scope > div > div, :scope .Comment--H5QmJwe9, :scope [class*="Comment--"]');
+                        children.forEach(function(child) {
+                            var text = (child.innerText || '').trim();
+                            // 评论通常包含日期和已购信息
+                            if (text.length > 20 && (text.includes('已购：') || text.includes('20'))) {
+                                // 提取评论内容（通常在最后）
+                                var lines = text.split('\\n').filter(function(l) { return l.trim(); });
+                                if (lines.length >= 2) {
+                                    // 最后几行通常是评论内容
+                                    var commentText = lines.slice(-2).join(' ');
+                                    if (commentText.length > 5 && commentText.length < 300) {
+                                        results.push({text: commentText, source: 'tab0'});
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    
+                    // 方法2: 通过关键词直接搜索包含评论的元素
+                    var commentKeywords = ['手感和质量', '味道有点大', '还行', '挺好的', '不错', '满意'];
+                    var allDivs = document.querySelectorAll('div[class*="content"], div[class*="text"], div[class*="Comment"], span[class*="content"], span[class*="text"]');
+                    allDivs.forEach(function(div) {
+                        var text = (div.innerText || '').trim();
+                        if (text.length >= 5 && text.length <= 300) {
+                            var hasKeyword = commentKeywords.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (hasKeyword) {
+                                results.push({text: text, source: 'keyword'});
+                            }
+                        }
+                    });
+                    
+                    // 方法3: 查找包含用户名和日期的父元素
+                    var userElems = document.querySelectorAll('*');
+                    for (var i = 0; i < userElems.length; i++) {
+                        var el = userElems[i];
+                        var text = (el.innerText || '').trim();
+                        // 如果元素包含日期格式和已购信息，可能是评论
+                        if (text.includes('已购：') && text.includes('20') && text.length > 30) {
+                            var lines = text.split('\\n').filter(function(l) { return l.trim(); });
+                            // 找评论内容（通常是纯文本行，不包含特殊标记）
+                            for (var j = 0; j < lines.length; j++) {
+                                var line = lines[j].trim();
+                                if (line.length > 10 && line.length < 200 && 
+                                    !line.includes('已购：') && !line.includes('20') &&
+                                    !line.includes('淘宝') && !line.includes('天猫')) {
+                                    results.push({text: line, source: 'pattern'});
+                                }
+                            }
+                        }
+                    }
+                    
+                    // 方法4: 查找所有段落文字
+                    var paragraphs = document.querySelectorAll('p, div > span');
+                    paragraphs.forEach(function(p) {
+                        var text = (p.innerText || '').trim();
+                        // 中文评论特征：主要是中文字符，长度适中
+                        var chineseChars = (text.match(/[\\u4e00-\\u9fa5]/g) || []).length;
+                        if (chineseChars > 10 && text.length >= 10 && text.length <= 200) {
+                            var hasExclude = strictExclude.some(function(kw) {
+                                return text.indexOf(kw) !== -1;
+                            });
+                            if (!hasExclude) {
+                                results.push({text: text, source: 'paragraph'});
+                            }
+                        }
+                    });
+                    
+                    // 过滤和去重
+                    var seen = {};
+                    var filteredResults = [];
+                    results.forEach(function(item) {
+                        var text = item.text;
+                        
+                        // 检查是否包含严格排除关键词
+                        var hasExclude = strictExclude.some(function(kw) {
+                            return text.indexOf(kw) !== -1;
+                        });
+                        if (hasExclude) return;
+                        
+                        // 排除导航文字
+                        if (text.split('/').length > 3) return;
+                        if (text.split('|').length > 3) return;
+                        
+                        // 排除过短的
+                        if (text.length < 5) return;
+                        
+                        // 去重
+                        if (!seen[text]) {
+                            seen[text] = true;
+                            filteredResults.push(text);
+                        }
+                    });
+                    
+                    return filteredResults.slice(0, 50);
+                })();
+                """
+            
+            results = self.driver.execute_script(script)
+            
+            if results:
+                print(f"  备用方法提取到 {len(results)} 条候选内容")
+                for text in results:
+                    # 使用宽松的验证
+                    if self._is_valid_comment(text, product_name):
+                        # 避免重复
+                        if not any(c['content'] == text for c in comments):
+                            comments.append({
+                                'product_id': item_id,
+                                'product_name': product_name,
+                                'content': text,
+                                'rating': None,
+                                'review_time': None,
+                                'source': 'taobao_crawler'
+                            })
+                print(f"  备用方法验证后剩余 {len(comments)} 条有效评论")
+                        
+        except Exception as e:
+            print(f"  备用提取方法出错: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        return comments
+    
+    def _is_valid_comment(self, text, product_name):
+        """检查文本是否是有效的评论内容"""
+        if not text:
+            return False
+        
+        # 长度检查 - 放宽到5-500字
+        if len(text) < 5 or len(text) > 500:
+            return False
+        
+        # 排除商品名称（但允许部分匹配）
+        if product_name and len(product_name) > 10:
+            # 如果商品名称很长，只检查前10个字符
+            if product_name[:10] in text:
+                return False
+        
+        # 排除导航和按钮文字（严格排除）
+        strict_exclude = [
+            '登录', '注册', '购物车', '收藏夹', '我的淘宝', '卖家中心',
+            '宝贝详情', '专柜服务', '猜你喜欢',
+            '立即购买', '加入购物车', '确认收货',
+            '淘宝网', '支付宝', '投诉', '举报',
+            '阿里巴巴集团', '增值电信业务经营许可证', '版权所有',
+            '规则协议', '新手上路', '付款方式', '淘宝特色'
+        ]
+        
+        for kw in strict_exclude:
+            if kw in text:
+                return False
+        
+        # 检查是否主要是中文（至少30%是中文）
+        chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
+        if chinese_chars < len(text) * 0.3:
+            return False
+        
+        # 如果文本很短（5-15字），需要包含明显的评论特征词
+        if len(text) <= 15:
+            short_keywords = ['好', '赞', '快', '值', '棒', '不错', '喜欢', '满意', '好评', '行', '可以', '还行']
+            if not any(kw in text for kw in short_keywords):
+                # 但如果是纯中文短句，也接受
+                if chinese_chars >= len(text) * 0.8:
+                    return True
+                return False
+        
+        # 中长评论：检查是否包含评论特征词
+        comment_keywords = [
+            # 基础评价
+            '好', '赞', '快', '值', '棒', '行', 'OK', 'ok', '可以',
+            # 产品相关
+            '质量', '发货', '物流', '快递', '包装', '服务', '态度', '店',
+            '大小', '颜色', '材质', '做工', '款式', '效果', '样子', '尺寸',
+            '手感', '防滑', '贴合', '贴', '使用', '体验',
+            # 情感表达
+            '满意', '不错', '很好', '好看', '喜欢', '值得', '推荐', '惊喜',
+            '收到', '宝贝', '下次', '回购', '购买', '买了', '给了', '选的',
+            '挺', '比较', '非常', '特别', '真的', '超级', '相当', '太',
+            '第一', '第二次', '老客户', '回头客', '多次',
+            # 常用表达
+            '还是', '就是', '有点', '一点', '没有', '觉得',
+            '适合', '正好', '刚好', '原来', '之前', '以后',
+            # 负面评价也算评论
+            '差', '不好', '失望', '问题', '瑕疵', '损坏', '坏', '慢', '贵'
+        ]
+        
+        has_keyword = any(kw in text for kw in comment_keywords)
+        
+        # 如果没有关键词，但长度合适且是中文，也可以接受
+        if not has_keyword:
+            if len(text) >= 8 and len(text) <= 200:
+                # 检查是否主要是中文
+                if chinese_chars >= len(text) * 0.6:
+                    # 排除看起来像导航的文字
+                    if text.count('/') <= 1 and text.count('|') <= 1:
+                        return True
+            return False
+        
+        # 排除纯导航文字（通常有多个斜杠分隔）
+        if text.count('/') > 2 or text.count('|') > 2:
+            return False
+        
+        return True
+    
+
+    
+    def _extract_time(self, container):
+        """提取评论时间"""
+        try:
+            time_selectors = ['.rate-grid-date', '.tm-rate-date', 'time', '.date']
+            for sel in time_selectors:
+                try:
+                    elem = container.find_element(By.CSS_SELECTOR, sel)
+                    time_text = elem.text.strip()
+                    # 解析时间格式
+                    return self._parse_time(time_text)
+                except NoSuchElementException:
+                    continue
+        except:
+            pass
+        return None
+    
+    def _extract_rating(self, container):
+        """提取评分"""
+        try:
+            # 查找星星元素
+            stars = container.find_elements(By.CSS_SELECTOR, '.rate-grid-star-on, .tm-rate-star, [class*="star"]')
+            if stars:
+                return len(stars)
+        except:
+            pass
+        return None
+    
+    def _parse_time(self, time_text):
+        """解析时间文本 - 增强版，支持更多格式"""
+        if not time_text:
+            return None
+        
+        # 清理文本
+        time_text = time_text.strip()
+        
+        try:
+            # 1. 尝试解析 "2024-01-15 12:30:45" 或 "2024-01-15" 格式
+            if re.match(r'\d{4}-\d{2}-\d{2}', time_text):
+                try:
+                    # 尝试解析带时间的格式
+                    if ' ' in time_text or 'T' in time_text:
+                        # 处理 ISO 格式 (2024-01-15T12:30:45)
+                        time_str = time_text.replace('T', ' ').split('.')[0]  # 移除毫秒部分
+                        if len(time_str) >= 19:
+                            return datetime.strptime(time_str[:19], '%Y-%m-%d %H:%M:%S')
+                    return datetime.strptime(time_text[:10], '%Y-%m-%d')
+                except:
+                    pass
+            
+            # 2. 尝试解析 "2024.01.15" 格式（点分隔）
+            match = re.match(r'(\d{4})\.(\d{2})\.(\d{2})', time_text)
+            if match:
+                year, month, day = match.groups()
+                return datetime(int(year), int(month), int(day))
+            
+            # 3. 尝试解析 "2024/01/15" 格式（斜杠分隔）
+            match = re.match(r'(\d{4})/(\d{2})/(\d{2})', time_text)
+            if match:
+                year, month, day = match.groups()
+                return datetime(int(year), int(month), int(day))
+            
+            # 4. 尝试解析 "2024年01月15日" 格式（完整中文日期）
+            match = re.match(r'(\d{4})年(\d{2})月(\d{2})日', time_text)
+            if match:
+                year, month, day = match.groups()
+                return datetime(int(year), int(month), int(day))
+            
+            # 5. 尝试解析 "01月15日" 格式（今年日期）
+            match = re.match(r'(\d{1,2})月(\d{1,2})日', time_text)
+            if match:
+                month, day = match.groups()
+                year = datetime.now().year
+                return datetime(year, int(month), int(day))
+            
+            # 6. 尝试解析 "昨天 12:30" 格式
+            if '昨天' in time_text:
+                yesterday = datetime.now() - timedelta(days=1)
+                # 尝试提取时间部分
+                time_match = re.search(r'(\d{1,2}):(\d{2})', time_text)
+                if time_match:
+                    hour, minute = time_match.groups()
+                    return yesterday.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+                return yesterday.replace(hour=0, minute=0, second=0, microsecond=0)
+            
+            # 7. 尝试解析 "X天前" 格式
+            match = re.match(r'(\d+)\s*天前', time_text)
+            if match:
+                days = int(match.group(1))
+                return datetime.now() - timedelta(days=days)
+            
+            # 8. 尝试解析 "X小时前" 格式
+            match = re.match(r'(\d+)\s*小时前', time_text)
+            if match:
+                hours = int(match.group(1))
+                return datetime.now() - timedelta(hours=hours)
+            
+            # 9. 尝试解析 "X分钟前" 格式
+            match = re.match(r'(\d+)\s*分钟前', time_text)
+            if match:
+                minutes = int(match.group(1))
+                return datetime.now() - timedelta(minutes=minutes)
+            
+            # 10. 尝试解析 "刚刚" 格式
+            if time_text == '刚刚':
+                return datetime.now()
+            
+            # 11. 尝试解析时间戳（毫秒或秒）
+            # 纯数字且长度在10-13位之间
+            if re.match(r'^\d{10,13}$', time_text):
+                timestamp = int(time_text)
+                # 判断是毫秒还是秒（毫秒时间戳通常大于10位）
+                if timestamp > 1000000000000:  # 毫秒时间戳
+                    timestamp = timestamp / 1000
+                return datetime.fromtimestamp(timestamp)
+                
+        except Exception as e:
+            # 调试时打印错误
+            # print(f"时间解析失败 '{time_text}': {e}")
+            pass
+        
+        return None
+    
+    def _next_page(self):
+        """翻到下一页"""
+        try:
+            print("  尝试翻到下一页...")
+            
+            # 先滚动到页面底部，确保翻页按钮可见
+            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.9);")
+            time.sleep(0.1)  # 最小等待100ms
+            
+            # XPath 选择器 - 增强版
+            xpath_selectors = [
+                # 通用下一页
+                "//a[contains(@class, 'next')]",
+                "//a[contains(text(), '下一页')]",
+                "//button[contains(@class, 'next')]",
+                "//a[contains(text(), 'Next')]",
+                "//li[contains(@class, 'next')]//a",
+                # 淘宝/天猫评价页面
+                "//a[contains(@class, 'pg-next')]",
+                "//a[contains(@class, 'page-next')]",
+                "//a[contains(@rel, 'next')]",
+                "//li[contains(@class, 'pagination-next')]//a",
+                "//a[contains(@class, 'pagination-next')]",
+                "//span[contains(text(), '下一页')]/parent::a",
+                "//span[contains(text(), '下一页')]/parent::button",
+                "//a[contains(@title, '下一页')]",
+                # 通过图标查找
+                "//i[contains(@class, 'next')]/parent::a",
+                "//i[contains(@class, 'right')]/parent::a",
+            ]
+            
+            for selector in xpath_selectors:
+                try:
+                    elements = self.driver.find_elements(By.XPATH, selector)
+                    for element in elements:
+                        if element.is_displayed():
+                            # 检查是否被禁用
+                            class_attr = element.get_attribute('class') or ''
+                            if 'disabled' in class_attr or 'disable' in class_attr:
+                                continue
+                            
+                            print(f"  找到翻页按钮: {element.text[:20] if element.text else 'Next'}")
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                            time.sleep(0.05)  # 最小等待50ms
+                            try:
+                                element.click()
+                                print("  ✓ 点击翻页按钮成功")
+                                time.sleep(0.1)  # 最小等待100ms
+                                return True
+                            except Exception as click_err:
+                                print(f"  普通点击失败，尝试JavaScript点击: {click_err}")
+                                try:
+                                    self.driver.execute_script("arguments[0].click();", element)
+                                    print("  ✓ JavaScript点击翻页按钮成功")
+                                    time.sleep(0.1)  # 最小等待100ms
+                                    return True
+                                except:
+                                    continue
+                except Exception:
+                    continue
+            
+            # CSS 选择器 - 增强版
+            css_selectors = [
+                "a[class*='next']",
+                "button[class*='next']",
+                ".next-page",
+                "[data-page='next']",
+                "a.pg-next",
+                "a.page-next",
+                ".pagination-next",
+                "a[rel='next']",
+                ".page-next a",
+                ".pagination .next",
+            ]
+            
+            for selector in css_selectors:
+                try:
+                    elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    for element in elements:
+                        if element.is_displayed():
+                            class_attr = element.get_attribute('class') or ''
+                            if 'disabled' in class_attr or 'disable' in class_attr:
+                                continue
+                            
+                            print(f"  找到翻页按钮(CSS): {element.text[:20] if element.text else 'Next'}")
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                            time.sleep(0.05)  # 最小等待50ms
+                            try:
+                                element.click()
+                                print("  ✓ 点击翻页按钮成功")
+                                time.sleep(0.1)  # 最小等待100ms
+                                return True
+                            except:
+                                try:
+                                    self.driver.execute_script("arguments[0].click();", element)
+                                    print("  ✓ JavaScript点击翻页按钮成功")
+                                    time.sleep(0.1)  # 最小等待100ms
+                                    return True
+                                except:
+                                    continue
+                except Exception:
+                    continue
+            
+            # 尝试通过JavaScript查找并点击
+            try:
+                print("  尝试通过JavaScript查找翻页按钮...")
+                result = self.driver.execute_script("""
+                    // 方法1: 通过文本内容查找
+                    var allElements = document.querySelectorAll('a, button, span');
+                    for (var i = 0; i < allElements.length; i++) {
+                        var el = allElements[i];
+                        var text = el.textContent || el.innerText || '';
+                        if (text.includes('下一页') || text.includes('>>') || text === '>') {
+                            // 检查是否可见且未被禁用
+                            var style = window.getComputedStyle(el);
+                            if (style.display !== 'none' && style.visibility !== 'hidden') {
+                                var parent = el.parentElement;
+                                if (parent && (parent.className.includes('disabled') || parent.disabled)) {
+                                    continue;
+                                }
+                                el.click();
+                                return 'Clicked: ' + text;
+                            }
+                        }
+                    }
+                    
+                    // 方法2: 在分页区域内查找
+                    var paginations = document.querySelectorAll('.pagination, .page-nav, .page-navitor, [class*="pagination"], [class*="page-nav"]');
+                    for (var i = 0; i < paginations.length; i++) {
+                        var links = paginations[i].querySelectorAll('a');
+                        for (var j = 0; j < links.length; j++) {
+                            var link = links[j];
+                            var text = link.textContent || '';
+                            // 查找包含 > 或 下一页 的链接
+                            if (text.includes('>') || text.includes('下一页') || link.className.includes('next')) {
+                                if (!link.className.includes('disabled') && !link.disabled) {
+                                    link.click();
+                                    return 'Clicked pagination: ' + text;
+                                }
+                            }
+                        }
+                    }
+                    
+                    return null;
+                """)
+                if result:
+                    print(f"  ✓ JavaScript翻页成功: {result}")
+                    time.sleep(0.8)  # 减少到0.8秒
+                    return True
+            except Exception as e:
+                print(f"  JavaScript翻页失败: {e}")
+            
+            print("  未找到翻页按钮，可能已是最后一页或页面结构不同")
+            return False
+            
+        except Exception as e:
+            print(f"翻页失败: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    def close(self):
+        """关闭浏览器"""
+        if self.driver:
+            self.driver.quit()
+            self.driver = None
+            print("浏览器已关闭")
+    
+    def __enter__(self):
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
+def extract_item_id(url_or_id):
+    """
+    从URL或直接获取商品ID
+    
+    Args:
+        url_or_id: 商品URL或商品ID
+        
+    Returns:
+        tuple: (商品ID, 平台) 或 (None, None)
+               平台: 'taobao', 'tmall', 'jd', 'unknown'
+    """
+    url_or_id = url_or_id.strip()
+    
+    # 如果是纯数字，优先认为是淘宝（因为淘宝ID也可能很长）
+    # 让用户在调用时指定平台，或者尝试多个平台
+    if url_or_id.isdigit():
+        # 京东商品ID通常10-13位，淘宝/天猫通常10-16位
+        # 由于无法准确判断，默认返回淘宝，让调用方尝试
+        return (url_or_id, 'taobao')
+    
+    # 先进行URL解码，处理被编码的URL
+    try:
+        from urllib.parse import unquote
+        decoded_url = unquote(url_or_id)
+        # 如果解码后有变化，使用解码后的URL
+        if decoded_url != url_or_id:
+            url_or_id = decoded_url
+    except:
+        pass
+    
+    # 京东商品链接（优先检查，因为格式最明确）
+    jd_patterns = [
+        r'item\.jd\.com/(\d+)\.html',
+        r'item\.jd\.com/(\d+)\.htm',
+        r'item\.m\.jd\.com/product/(\d+)\.html',
+        r'item\.m\.jd\.com/ware/view\.action\?wareId=(\d+)',
+        r'jd\.com/(\d+)\.html',
+        r'jd\.com/product/(\d+)',
+    ]
+    for pattern in jd_patterns:
+        match = re.search(pattern, url_or_id)
+        if match:
+            return (match.group(1), 'jd')
+    
+    # 天猫商品链接（优先于淘宝，因为tmall.com域名明确）
+    tmall_patterns = [
+        r'detail\.tmall\.com/item\.htm\?id=(\d+)',
+        r'detail\.tmall\.com/item\.htm.*[?&]id=(\d+)',
+        r'tmall\.com/item\.htm\?id=(\d+)',
+        r'tmall\.com/item/.*id=(\d+)',
+        r'detail\.m\.tmall\.com/item\.htm\?id=(\d+)',
+    ]
+    for pattern in tmall_patterns:
+        match = re.search(pattern, url_or_id)
+        if match:
+            return (match.group(1), 'tmall')
+    
+    # 淘宝商品链接
+    taobao_patterns = [
+        r'item\.taobao\.com/item\.htm\?id=(\d+)',
+        r'item\.taobao\.com/item\.htm.*[?&]id=(\d+)',
+        r'm\.tb\.cn/h\.[a-zA-Z0-9]+',  # 淘宝短链接
+        r'taobao\.com/item\.htm\?id=(\d+)',
+        r'a\.m\.taobao\.com/i(\d+)',
+        r'm\.taobao\.com/detail/detail\.html\?id=(\d+)',
+    ]
+    for pattern in taobao_patterns:
+        match = re.search(pattern, url_or_id)
+        if match:
+            # 如果是短链接，返回特殊标记
+            if 'm.tb.cn' in url_or_id:
+                return (url_or_id, 'taobao')  # 返回完整URL，让爬虫处理短链接
+            return (match.group(1), 'taobao')
+    
+    # 通用模式：从任何URL中提取id参数
+    generic_patterns = [
+        r'[?&]id=(\d{10,20})',  # id参数，通常是10-20位数字
+    ]
+    for pattern in generic_patterns:
+        match = re.search(pattern, url_or_id)
+        if match:
+            item_id = match.group(1)
+            # 根据域名判断平台
+            if 'jd.com' in url_or_id:
+                return (item_id, 'jd')
+            elif 'tmall.com' in url_or_id:
+                return (item_id, 'tmall')
+            elif 'taobao.com' in url_or_id:
+                return (item_id, 'taobao')
+            else:
+                return (item_id, 'taobao')  # 默认淘宝
+    
+    return (None, None)
+
+
+if __name__ == '__main__':
+    # 测试代码
+    print("电商评论爬虫测试")
+    print("=" * 50)
+    
+    # 示例商品ID（请替换为实际的商品ID）
+    test_item_id = input("请输入商品ID或商品链接: ")
+    
+    item_id, platform = extract_item_id(test_item_id)
+    if not item_id:
+        print("无效的商品ID或链接")
+        exit(1)
+    
+    print(f"商品ID: {item_id}")
+    print(f"平台: {platform}")
+    
+    with TaobaoCommentCrawler(headless=False) as crawler:
+        # 登录
+        if crawler.login(wait_time=120):
+            # 爬取评论
+            comments = crawler.crawl_comments(item_id, max_comments=30)
+            
+            print("\n爬取结果:")
+            print(f"共获取 {len(comments)} 条评论")
+            
+            for i, comment in enumerate(comments[:5], 1):
+                print(f"\n--- 评论 {i} ---")
+                print(f"内容: {comment['content'][:100]}...")
+                print(f"商品: {comment['product_name']}")

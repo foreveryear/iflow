@@ -1,0 +1,16 @@
+{
+  "name": "ppt_workspace",
+  "version": "1.0.0",
+  "main": "create_ppt.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "pptxgenjs": "^4.0.1",
+    "sharp": "^0.34.5"
+  }
+}
