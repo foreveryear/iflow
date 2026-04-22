@@ -1332,7 +1332,7 @@
 
         async function loadTrendData() {
             try {
-                const res = await fetch('/api/reviews/trend?days=7', {credentials: 'include'});
+                const res = await fetch('/api/reviews/trend?days=0&basis=create_time', {credentials: 'include'});
                 const data = await res.json();
                 if (data.code === 200) {
                     renderTrendChart('chart-trend', data.data.labels || [], data.data.values || []);

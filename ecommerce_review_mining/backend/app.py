@@ -889,40 +889,59 @@ def get_sentiment_stats():
 @login_required
 def get_review_trend():
     """获取评论时间趋势数据。"""
-    days = request.args.get('days', 7, type=int)
+    days = request.args.get('days', None, type=int)
     product_id = request.args.get('product_id', '').strip()
-    days = max(3, min(days, 60))
+    basis = (request.args.get('basis', 'create_time') or 'create_time').strip()
+
+    if days is None:
+        days = 30
+    days = max(0, min(days, 3650))
 
     db = SessionLocal()
     try:
         from sqlalchemy import func
 
-        date_expr = func.date(func.coalesce(Review.review_time, Review.create_time))
+        if basis == 'review_time':
+            date_expr = func.date(Review.review_time)
+        elif basis == 'auto':
+            date_expr = func.date(func.coalesce(Review.review_time, Review.create_time))
+        else:
+            basis = 'create_time'
+            date_expr = func.date(Review.create_time)
+
         query = db.query(date_expr.label('day'), func.count(Review.id).label('count'))
+        query = query.filter(date_expr.isnot(None))
 
         if product_id:
             query = query.filter(Review.product_id == product_id)
 
-        start_day = (datetime.now() - timedelta(days=days - 1)).date()
-        query = query.filter(date_expr >= start_day)
+        start_day = None
+        if days > 0:
+            start_day = (datetime.now() - timedelta(days=days - 1)).date()
+            query = query.filter(date_expr >= start_day)
 
         rows = query.group_by(date_expr).order_by(date_expr).all()
         count_map = {str(row.day): row.count for row in rows if row.day is not None}
 
-        labels = []
-        values = []
-        for i in range(days):
-            day = start_day + timedelta(days=i)
-            day_str = day.strftime('%Y-%m-%d')
-            labels.append(day_str)
-            values.append(int(count_map.get(day_str, 0)))
+        if days > 0:
+            labels = []
+            values = []
+            for i in range(days):
+                day = start_day + timedelta(days=i)
+                day_str = day.strftime('%Y-%m-%d')
+                labels.append(day_str)
+                values.append(int(count_map.get(day_str, 0)))
+        else:
+            labels = [str(row.day) for row in rows if row.day is not None]
+            values = [int(row.count) for row in rows if row.day is not None]
 
         return jsonify({
             'code': 200,
             'data': {
                 'labels': labels,
                 'values': values,
-                'days': days
+                'days': days,
+                'basis': basis
             }
         })
     finally:
@@ -2275,20 +2294,27 @@ def start_crawl():
     if crawler_status['running']:
         return jsonify({'code': 400, 'message': '爬虫正在运行中，请等待完成'}), 400
     
-    data = request.get_json()
-    url_or_id = data.get('item_id', '').strip()
+    data = request.get_json() or {}
+    url_or_id = (data.get('item_id') or data.get('url_or_id') or '').strip()
     max_comments = data.get('max_comments', 100)
     headless = data.get('headless', True)
     
     if not url_or_id:
         return jsonify({'code': 400, 'message': '请输入商品ID或商品链接'}), 400
     
-    # 提取商品ID和平台
-    from crawler.taobao import extract_item_id
-    item_id, platform = extract_item_id(url_or_id)
+    # 提取商品ID和平台（强制加载最新爬虫源码）
+    import importlib
+    import crawler.taobao as taobao_module
+    taobao_module = importlib.reload(taobao_module)
+    item_id, platform = taobao_module.extract_item_id(url_or_id)
     
     if not item_id:
         return jsonify({'code': 400, 'message': '无效的商品ID或链接'}), 400
+
+    print(
+        f"【接口】收到爬虫请求: item={item_id} platform={platform or 'auto'} max={max_comments}",
+        flush=True
+    )
     
     # 保存当前用户ID供线程使用（Flask session在子线程中不可用）
     crawler_status['user_id'] = session.get('user_id', 1)
@@ -2319,13 +2345,20 @@ def start_crawl():
     
     def run_crawler():
         global crawler_status
-        from crawler.taobao import TaobaoCommentCrawler
+        print(f"【爬虫任务】已启动：平台={platform_name} 商品={item_id}", flush=True)
+        import importlib
+        import crawler.taobao as taobao_module
+        taobao_module = importlib.reload(taobao_module)
+        TaobaoCommentCrawler = taobao_module.TaobaoCommentCrawler
+        print(f"【爬虫代码】已加载: {taobao_module.__file__}", flush=True)
         import sys
 
         class CrawlerLogTee:
-            def __init__(self, stream, on_line):
+            def __init__(self, stream, on_line, fallback_stream=None, direct_console=None):
                 self.stream = stream
                 self.on_line = on_line
+                self.fallback_stream = fallback_stream or stream
+                self.direct_console = direct_console
                 self.buffer = ''
 
             def write(self, text):
@@ -2335,7 +2368,16 @@ def start_crawl():
                     self.stream.write(text)
                     self.stream.flush()
                 except Exception:
-                    pass
+                    try:
+                        self.fallback_stream.write(text)
+                        self.fallback_stream.flush()
+                    except Exception:
+                        try:
+                            if self.direct_console:
+                                self.direct_console.write(text)
+                                self.direct_console.flush()
+                        except Exception:
+                            pass
                 self.buffer += text
                 while '\n' in self.buffer:
                     line, self.buffer = self.buffer.split('\n', 1)
@@ -2351,12 +2393,37 @@ def start_crawl():
                 try:
                     self.stream.flush()
                 except Exception:
-                    pass
-        
-        original_stdout = sys.stdout
-        original_stderr = sys.stderr
-        stdout_tee = CrawlerLogTee(original_stdout, append_crawler_log)
-        stderr_tee = CrawlerLogTee(original_stderr, append_crawler_log)
+                    try:
+                        self.fallback_stream.flush()
+                    except Exception:
+                        try:
+                            if self.direct_console:
+                                self.direct_console.flush()
+                        except Exception:
+                            pass
+
+        console_stream = None
+        try:
+            console_stream = open('CONOUT$', 'w', encoding='utf-8', buffering=1)
+        except Exception:
+            console_stream = None
+
+        previous_stdout = sys.stdout
+        previous_stderr = sys.stderr
+        target_stdout = previous_stdout
+        target_stderr = previous_stderr
+        stdout_tee = CrawlerLogTee(
+            target_stdout,
+            append_crawler_log,
+            fallback_stream=getattr(sys, '__stdout__', target_stdout),
+            direct_console=console_stream,
+        )
+        stderr_tee = CrawlerLogTee(
+            target_stderr,
+            append_crawler_log,
+            fallback_stream=getattr(sys, '__stderr__', target_stderr),
+            direct_console=console_stream,
+        )
         sys.stdout = stdout_tee
         sys.stderr = stderr_tee
 
@@ -2473,8 +2540,13 @@ def start_crawl():
                 stderr_tee.flush()
             except Exception:
                 pass
-            sys.stdout = original_stdout
-            sys.stderr = original_stderr
+            sys.stdout = previous_stdout
+            sys.stderr = previous_stderr
+            if console_stream:
+                try:
+                    console_stream.close()
+                except Exception:
+                    pass
     
     thread = threading.Thread(target=run_crawler)
     thread.daemon = True
