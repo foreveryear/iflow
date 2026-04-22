@@ -87,11 +87,11 @@ class TaobaoCommentCrawler:
             })
             
             # 设置页面加载超时（防止页面卡死）
-            self.driver.set_page_load_timeout(10)  # 优化：从20秒减少到10秒
+            self.driver.set_page_load_timeout(8)
             # 设置脚本执行超时
-            self.driver.set_script_timeout(10)  # 优化：从20秒减少到10秒
+            self.driver.set_script_timeout(8)
             # 设置隐式等待时间
-            self.driver.implicitly_wait(2)  # 优化：从5秒减少到2秒
+            self.driver.implicitly_wait(1)
             
             print("浏览器驱动初始化成功")
             return True
@@ -117,9 +117,9 @@ class TaobaoCommentCrawler:
 
             print(f"\n【提示】登录成功，正在跳转到商品页面: {target_url}")
             try:
-                self.driver.set_page_load_timeout(15)
+                self.driver.set_page_load_timeout(8)
                 self.driver.get(target_url)
-                time.sleep(1)
+                time.sleep(0.1)
             except TimeoutException:
                 print("【警告】跳转商品页面超时，继续后续流程")
             except Exception as e:
@@ -167,7 +167,7 @@ class TaobaoCommentCrawler:
                 print("正在按目标商品链接重建登录上下文...")
                 print("=" * 50)
                 self.driver.get(target_url)
-                time.sleep(2)
+                time.sleep(0.2)
                 current_url = self.driver.current_url.lower()
                 already_on_login_page = self._is_login_page(current_url)
                 on_product_host = any(host in current_url for host in ['item.taobao.com', 'detail.tmall.com', 'item.jd.com'])
@@ -179,7 +179,7 @@ class TaobaoCommentCrawler:
                 
                 # 打开淘宝登录页面
                 self.driver.get('https://login.taobao.com/')
-                time.sleep(2)  # 优化：从3秒减少到2秒
+                time.sleep(0.2)
             elif already_on_login_page:
                 print("=" * 50)
                 print("检测到已在登录页面，等待登录...")
@@ -206,7 +206,7 @@ class TaobaoCommentCrawler:
                     
                     # 打印当前状态（每10秒打印一次）
                     elapsed = int(time.time() - start_time)
-                    if elapsed % 10 == 0 and elapsed > 0:
+                    if elapsed % 5 == 0 and elapsed > 0:
                         remaining = wait_time - elapsed
                         print(f"[{elapsed}s] 等待登录... 剩余 {remaining} 秒")
                     
@@ -215,7 +215,7 @@ class TaobaoCommentCrawler:
                         print(f"\n检测到页面跳转: {current_url}")
                         
                         # 等待页面稳定
-                        time.sleep(1)  # 优化：从2秒减少到1秒
+                        time.sleep(0.1)
                         
                         # 检测是否有登录后的用户信息
                         if self._verify_logged_in():
@@ -259,7 +259,7 @@ class TaobaoCommentCrawler:
                 except Exception as e:
                     print(f"检测过程出错: {e}")
                 
-                time.sleep(2)
+                time.sleep(0.2)
             
             print("\n" + "=" * 50)
             print("登录超时！请重试。")
@@ -362,7 +362,7 @@ class TaobaoCommentCrawler:
                 self.driver.get('https://www.taobao.com/')
             except TimeoutException:
                 print("【提示】打开淘宝首页超时，继续加载cookies")
-            time.sleep(2)
+            time.sleep(0.2)
             
             # 添加cookies
             for cookie in cookies:
@@ -380,7 +380,7 @@ class TaobaoCommentCrawler:
                 self.driver.get('https://www.taobao.com/')
             except TimeoutException:
                 print("【提示】刷新淘宝首页超时，继续验证登录状态")
-            time.sleep(3)
+            time.sleep(0.2)
             
             if self._verify_logged_in():
                 print("【提示】成功恢复登录状态")
@@ -420,7 +420,7 @@ class TaobaoCommentCrawler:
                 self.driver.get('https://www.taobao.com/')
             except TimeoutException:
                 print("【提示】打开淘宝首页超时，继续切换无头模式")
-            time.sleep(2)
+            time.sleep(0.2)
             
             # 恢复cookies
             if self._saved_cookies:
@@ -434,7 +434,7 @@ class TaobaoCommentCrawler:
             
             # 刷新验证
             self.driver.get('https://www.taobao.com/')
-            time.sleep(2)
+            time.sleep(0.2)
             
             print("【提示】已切换到后台模式")
             return True
@@ -583,14 +583,14 @@ class TaobaoCommentCrawler:
             for attempt in range(max_retries + 1):
                 try:
                     # 设置页面加载超时
-                    self.driver.set_page_load_timeout(20)
+                    self.driver.set_page_load_timeout(12)
                     self.driver.get(url)
                     print(f"  ✓ 页面加载成功")
                     break
                 except TimeoutException:
                     if attempt < max_retries:
                         print(f"  【警告】页面加载超时，第{attempt + 1}次重试...")
-                        time.sleep(2)
+                        time.sleep(0.2)
                     else:
                         print(f"  【错误】页面加载超时，已重试{max_retries}次")
                         if progress_callback:
@@ -600,7 +600,7 @@ class TaobaoCommentCrawler:
                     print(f"  【错误】访问页面失败: {e}")
                     if attempt < max_retries:
                         print(f"  第{attempt + 1}次重试...")
-                        time.sleep(2)
+                        time.sleep(0.2)
                     else:
                         if progress_callback:
                             progress_callback(0, max_comments, f'访问页面失败: {str(e)}')
@@ -623,10 +623,10 @@ class TaobaoCommentCrawler:
                             break
                 except:
                     pass
-                time.sleep(0.1)  # 优化：更快的轮询间隔
+                time.sleep(0.05)
             
             if not page_loaded:
-                time.sleep(0.1)  # 优化：减少额外等待时间到0.1秒
+                time.sleep(0.05)
             
             # 检查当前URL，确保页面确实跳转到了商品页面
             current_url = self.driver.current_url
@@ -642,7 +642,7 @@ class TaobaoCommentCrawler:
                     # 优化：快速检测页面重定向，减少等待时间
                     print("  等待页面重定向...")
                     for wait_i in range(4):  # 减少到4次轮询
-                        time.sleep(0.3)  # 减少到0.3秒
+                        time.sleep(0.1)
                         new_url = self.driver.current_url
                         if new_url != current_url:
                             current_url = new_url
@@ -653,7 +653,7 @@ class TaobaoCommentCrawler:
                         try:
                             if self.driver.execute_script("return document.readyState;") == "complete":
                                 # 如果页面已完成且URL稳定，提前退出
-                                if wait_i >= 1:  # 至少等待1轮确保稳定
+                                if wait_i >= 0:
                                     break
                         except:
                             pass
@@ -830,7 +830,7 @@ class TaobaoCommentCrawler:
                     print("滚动后评论节点无增长，停止爬取")
                     break
 
-                time.sleep(0.3)
+                time.sleep(0.1)
                 extract_round += 1
             
             # 如果评论数量超过目标，截取到目标数量
@@ -903,7 +903,7 @@ class TaobaoCommentCrawler:
                             
                             # 滚动到按钮
                             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-                            time.sleep(1)
+                            time.sleep(0.1)
                             
                             # 点击按钮
                             try:
@@ -912,7 +912,7 @@ class TaobaoCommentCrawler:
                                 self.driver.execute_script("arguments[0].click();", element)
                             
                             print(f"  ✓ 点击按钮成功，等待页面跳转...")
-                            time.sleep(3)
+                            time.sleep(0.2)
                             
                             # 等待页面跳转完成
                             for _ in range(10):
@@ -920,7 +920,7 @@ class TaobaoCommentCrawler:
                                 if new_url != current_url and ('item' in new_url or 'detail' in new_url):
                                     print(f"  ✓ 已跳转到商品页面: {new_url}")
                                     return True
-                                time.sleep(1)
+                                time.sleep(0.1)
                             
                             return True
                 except Exception as e:
@@ -945,7 +945,7 @@ class TaobaoCommentCrawler:
                         item_link = 'https:' + item_link
                     print(f"  提取到商品链接: {item_link}")
                     self.driver.get(item_link)
-                    time.sleep(3)
+                    time.sleep(0.2)
                     return True
             except Exception as e:
                 print(f"  提取链接失败: {e}")
@@ -1978,7 +1978,7 @@ class TaobaoCommentCrawler:
     def _ensure_loaded_comment_nodes(self, target_count, max_rounds=20, progress_callback=None):
         """
         滚动加载评论节点直到达到目标数量或连续无增长。
-        每轮等待不超过 2.4 秒，保证步骤间隔不超过 3 秒。
+        每轮等待不超过 1.2 秒，尽量减少空转等待。
         """
         try:
             target_count = max(0, int(target_count or 0))
@@ -2007,8 +2007,8 @@ class TaobaoCommentCrawler:
 
             wait_start = time.time()
             best_count = current_count
-            while time.time() - wait_start < 2.4:
-                time.sleep(0.3)
+            while time.time() - wait_start < 1.2:
+                time.sleep(0.15)
                 observed_count = self._count_loaded_comment_nodes()
                 if observed_count > best_count:
                     best_count = observed_count
@@ -2035,9 +2035,9 @@ class TaobaoCommentCrawler:
                     print("  尝试重新进入评论区域并展开全部评论...")
                     try:
                         self._click_comment_tab()
-                        time.sleep(0.3)
+                        time.sleep(0.1)
                         self._click_show_all_comments()
-                        time.sleep(0.3)
+                        time.sleep(0.1)
                     except Exception as retry_err:
                         print(f"  重新进入评论区域失败: {retry_err}")
                     retried_comment_entry = True
@@ -2050,7 +2050,7 @@ class TaobaoCommentCrawler:
                         window.scrollBy(0, Math.max(480, Math.floor(window.innerHeight * 0.8)));
                         window.dispatchEvent(new Event('scroll'));
                     """)
-                    time.sleep(0.3)
+                    time.sleep(0.1)
                     self.driver.execute_script("""
                         window.scrollBy(0, -120);
                         window.dispatchEvent(new Event('scroll'));
@@ -2419,12 +2419,12 @@ class TaobaoCommentCrawler:
         
         try:
             # 等待评论加载
-            time.sleep(0.1)
+            time.sleep(0.05)
 
             # 快速滚动加载评论
             print("  评价页面：快速滚动加载评论...")
             scroll_start_time = time.time()
-            max_scroll_time = 1.5
+            max_scroll_time = 1.0
             last_count = self._count_loaded_comment_nodes()
             no_change_count = 0
 
@@ -2445,7 +2445,7 @@ class TaobaoCommentCrawler:
                     break
 
                 try:
-                    WebDriverWait(self.driver, 0.8).until(
+                    WebDriverWait(self.driver, 0.4).until(
                         lambda driver: self._count_loaded_comment_nodes() > last_count
                     )
                 except TimeoutException:
@@ -2461,7 +2461,7 @@ class TaobaoCommentCrawler:
                     if no_change_count >= 2:
                         break
 
-                time.sleep(0.05)
+                time.sleep(0.03)
 
             # 先从评论容器里建立内容到时间的映射，后续JS结果可以直接补齐时间字段
             comment_time_map = {}
@@ -4388,13 +4388,13 @@ class TaobaoCommentCrawler:
                 """)
                 if result:
                     print(f"  ✓ JavaScript翻页成功: {result}")
-                    time.sleep(0.8)  # 减少到0.8秒
+                    time.sleep(0.2)
                     return True
             except Exception as e:
                 print(f"  JavaScript翻页失败: {e}")
             
             print("  未找到翻页按钮，继续通过滚动尝试加载更多评论")
-            time.sleep(1.0)
+            time.sleep(0.2)
             return True
             
         except Exception as e:

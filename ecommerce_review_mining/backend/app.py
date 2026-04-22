@@ -15,6 +15,7 @@ import json
 import os
 import re
 import csv
+import sys
 
 from database import SessionLocal, init_db
 from models import User, Review, Sentiment, Topic, ReviewTopic, Stopword
@@ -31,6 +32,12 @@ app.secret_key = 'your-secret-key-here'  # 生产环境应使用环境变量
 app.config['SESSION_COOKIE_MAXAGE'] = 3600  # 会话超时1小时
 
 CORS(app, supports_credentials=True)
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 
 crawler_status_lock = Lock()
@@ -2361,7 +2368,7 @@ def start_crawl():
         crawler_status['logs'] = []
         crawler_status['last_log'] = ''
 
-        append_crawler_log('正在初始化浏览器...')
+        print('正在初始化浏览器...')
         
         crawler = None
         try:
@@ -2388,7 +2395,7 @@ def start_crawl():
                 crawler_status['total'] = total
                 if message:
                     crawler_status['message'] = message
-                    append_crawler_log(message)
+                    print(message)
                 crawler_status['progress'] = 20 + int((current / max(total, 1)) * 60)
             
             # 同时传入提取后的商品ID与用户原始输入，确保登录后优先回跳完整输入链接
@@ -2406,7 +2413,7 @@ def start_crawl():
             if comments:
                 crawler_status['message'] = f'正在保存 {len(comments)} 条评论到数据库...'
                 crawler_status['progress'] = 80
-                append_crawler_log(crawler_status['message'])
+                print(crawler_status['message'])
                 
                 db = SessionLocal()
                 saved_count = 0
@@ -2435,12 +2442,12 @@ def start_crawl():
                 crawler_status['total'] = len(comments)
                 crawler_status['current'] = saved_count
                 crawler_status['message'] = f'成功从{platform_name}爬取并保存 {saved_count} 条评论'
-                append_crawler_log(crawler_status['message'])
+                print(crawler_status['message'])
                 print(f"【完成】成功保存 {saved_count} 条评论到数据库")
             else:
                 crawler_status['progress'] = 100
                 crawler_status['message'] = f'{platform_name}爬取完成，但未获取到评论数据（可能是页面结构变化、商品不存在或需要验证）'
-                append_crawler_log(crawler_status['message'])
+                print(crawler_status['message'])
                 print("【警告】未获取到评论数据")
                 
         except Exception as e:
@@ -2449,7 +2456,7 @@ def start_crawl():
             print(f"\n【错误】爬取出错: {error_msg}")
             traceback.print_exc()
             crawler_status['message'] = f'爬取出错: {error_msg}'
-            append_crawler_log(f'【错误】爬取出错: {error_msg}')
+            print(f'【错误】爬取出错: {error_msg}')
         finally:
             if crawler:
                 try:
@@ -2523,4 +2530,4 @@ if __name__ == '__main__':
     initialize_old_topics()
     
     # 启动应用
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=True, use_reloader=False)
