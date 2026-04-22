@@ -171,24 +171,6 @@ class ReviewTopic(Base):
         return f"<ReviewTopic(review_id={self.review_id}, topic_id={self.topic_id})>"
 
 
-class Dictionary(Base):
-    """自定义词典表"""
-    __tablename__ = 't_dictionary'
-
-    id = Column(Integer, primary_key=True, autoincrement=True, comment='词典ID')
-    word = Column(String(100), nullable=False, unique=True, comment='词条')
-    word_type = Column(String(20), default='custom', comment='词类型')
-    create_time = Column(DateTime, server_default=func.now(), comment='创建时间')
-
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'word': self.word,
-            'word_type': self.word_type,
-            'create_time': self.create_time.strftime('%Y-%m-%d %H:%M:%S') if self.create_time else None
-        }
-
-
 class Stopword(Base):
     """停用词表"""
     __tablename__ = 't_stopword'

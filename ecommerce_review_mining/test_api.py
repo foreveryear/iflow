@@ -104,23 +104,7 @@ def test_all():
     print("✓ 获取用户列表成功\n")
     
     print("=" * 60)
-    print("10. 测试词典管理")
-    print("=" * 60)
-    resp = session.get(f"{BASE_URL}/api/admin/dictionary")
-    print(f"响应: {resp.json()}")
-    assert resp.json()['code'] == 200, "获取词典失败"
-    print("✓ 获取词典成功\n")
-    
-    print("=" * 60)
-    print("11. 测试停用词管理")
-    print("=" * 60)
-    resp = session.get(f"{BASE_URL}/api/admin/stopwords")
-    print(f"响应: {resp.json()}")
-    assert resp.json()['code'] == 200, "获取停用词失败"
-    print("✓ 获取停用词成功\n")
-    
-    print("=" * 60)
-    print("12. 测试登出")
+    print("10. 测试登出")
     print("=" * 60)
     resp = session.post(f"{BASE_URL}/api/user/logout")
     print(f"响应: {resp.json()}")

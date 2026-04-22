@@ -7,6 +7,8 @@ from flask_cors import CORS
 from functools import wraps
 from datetime import datetime, timedelta
 from collections import Counter, defaultdict
+from threading import Lock
+from contextlib import redirect_stdout, redirect_stderr
 import pandas as pd
 import io
 import json
@@ -15,7 +17,7 @@ import re
 import csv
 
 from database import SessionLocal, init_db
-from models import User, Review, Sentiment, Topic, ReviewTopic, Dictionary, Stopword
+from models import User, Review, Sentiment, Topic, ReviewTopic, Stopword
 
 # 获取项目根目录
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +31,34 @@ app.secret_key = 'your-secret-key-here'  # 生产环境应使用环境变量
 app.config['SESSION_COOKIE_MAXAGE'] = 3600  # 会话超时1小时
 
 CORS(app, supports_credentials=True)
+
+
+crawler_status_lock = Lock()
+
+
+def append_crawler_log(message):
+    """追加一条爬虫运行日志，供前端实时轮询展示。"""
+    if message is None:
+        return
+
+    text = str(message).strip()
+    if not text:
+        return
+
+    if re.match(r'^\d+\.\d+\.\d+\.\d+\s+-\s+-\s+\[', text):
+        return
+    if text.startswith(('* Running on', '* Debugger', 'WARNING: This is a development server.', 'Press CTRL+C to quit', '* Serving Flask app')):
+        return
+
+    timestamp = datetime.now().strftime('%H:%M:%S')
+    entry = f'[{timestamp}] {text}'
+
+    with crawler_status_lock:
+        logs = crawler_status.setdefault('logs', [])
+        logs.append(entry)
+        if len(logs) > 160:
+            del logs[:-160]
+        crawler_status['last_log'] = entry
 
 
 def format_datetime_value(value):
@@ -84,6 +114,197 @@ def tokenize_for_analysis(text, stopwords):
 
     words = [w.strip().lower() for w in jieba.cut(text) if w and w.strip()]
     return [w for w in words if len(w) > 1 and w not in stopwords and not w.isdigit()]
+
+
+def format_sentiment_label(sentiment):
+    """统一情感标签显示。"""
+    mapping = {
+        'positive': '正面',
+        'negative': '负面',
+        'neutral': '中性'
+    }
+    if sentiment in mapping:
+        return mapping[sentiment]
+    return sentiment or '未分析'
+
+
+def parse_topic_keywords(raw_keywords):
+    """解析主题关键词，兼容JSON字符串、普通字符串与列表。"""
+    if isinstance(raw_keywords, list):
+        return [str(item).strip() for item in raw_keywords if str(item).strip()]
+
+    if isinstance(raw_keywords, str):
+        raw_text = raw_keywords.strip()
+        if not raw_text:
+            return []
+
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        except Exception:
+            pass
+
+        return [piece for piece in re.split(r'[、,，\s]+', raw_text) if piece]
+
+    return []
+
+
+def build_topic_summary(db, limit=None):
+    """构建主题导出摘要（覆盖率、情感分布、代表观点）。"""
+    from sqlalchemy import func
+
+    topic_query = db.query(Topic).order_by(Topic.create_time.desc())
+    if limit:
+        topic_query = topic_query.limit(limit)
+
+    topics = topic_query.all()
+    if not topics:
+        return []
+
+    topic_ids = [topic.id for topic in topics]
+    review_total = db.query(func.count(Review.id)).scalar() or 0
+
+    topic_count_rows = (
+        db.query(ReviewTopic.topic_id, func.count(ReviewTopic.id).label('review_count'))
+        .filter(ReviewTopic.topic_id.in_(topic_ids))
+        .group_by(ReviewTopic.topic_id)
+        .all()
+    )
+    topic_review_count_map = {row.topic_id: int(row.review_count) for row in topic_count_rows}
+
+    topic_sentiment_rows = (
+        db.query(
+            ReviewTopic.topic_id,
+            Sentiment.sentiment,
+            func.count(Sentiment.id).label('count')
+        )
+        .join(Sentiment, Sentiment.review_id == ReviewTopic.review_id)
+        .filter(ReviewTopic.topic_id.in_(topic_ids))
+        .group_by(ReviewTopic.topic_id, Sentiment.sentiment)
+        .all()
+    )
+
+    topic_sentiment_map = defaultdict(lambda: {'positive': 0, 'negative': 0, 'neutral': 0})
+    for row in topic_sentiment_rows:
+        if row.sentiment in topic_sentiment_map[row.topic_id]:
+            topic_sentiment_map[row.topic_id][row.sentiment] = int(row.count)
+
+    opinion_rows = (
+        db.query(ReviewTopic.topic_id, Review.content, ReviewTopic.probability)
+        .join(Review, Review.id == ReviewTopic.review_id)
+        .filter(ReviewTopic.topic_id.in_(topic_ids))
+        .order_by(ReviewTopic.topic_id.asc(), ReviewTopic.probability.desc())
+        .all()
+    )
+
+    topic_opinions_map = defaultdict(list)
+    topic_opinion_seen = defaultdict(set)
+    for row in opinion_rows:
+        content = (row.content or '').strip()
+        if not content:
+            continue
+
+        snippet = content[:120]
+        if snippet in topic_opinion_seen[row.topic_id]:
+            continue
+        if len(topic_opinions_map[row.topic_id]) >= 3:
+            continue
+
+        topic_opinion_seen[row.topic_id].add(snippet)
+        topic_opinions_map[row.topic_id].append({
+            'content': snippet,
+            'relevance': round(safe_float(row.probability), 4)
+        })
+
+    topic_summaries = []
+    for topic in topics:
+        keywords = parse_topic_keywords(topic.keywords)
+        keyword_text = '、'.join(keywords)
+        review_count = topic_review_count_map.get(topic.id, 0)
+        sentiment_dist = topic_sentiment_map[topic.id]
+        analyzed_count = sentiment_dist['positive'] + sentiment_dist['negative'] + sentiment_dist['neutral']
+
+        coverage_rate = round((review_count / review_total) * 100, 2) if review_total else 0.0
+        negative_rate = round((sentiment_dist['negative'] / analyzed_count) * 100, 2) if analyzed_count else 0.0
+
+        topic_summaries.append({
+            'topic_id': topic.id,
+            'topic_name': topic.topic_name,
+            'keywords': keywords,
+            'keywords_text': keyword_text,
+            'review_count': review_count,
+            'coverage_rate': coverage_rate,
+            'sentiment_distribution': sentiment_dist,
+            'analyzed_count': analyzed_count,
+            'negative_rate': negative_rate,
+            'representative_opinions': topic_opinions_map.get(topic.id, []),
+            'create_time': format_datetime_value(topic.create_time)
+        })
+
+    return topic_summaries
+
+
+def analyze_duplicate_reviews(reviews, preview_limit=10):
+    """分析重复评论分组，返回待删ID和预览信息。"""
+    limit = max(1, min(int(preview_limit or 10), 50))
+
+    groups = {}
+    ordered_keys = []
+
+    for review in reviews:
+        normalized_content = preprocess_review_text(review.content)
+        dedup_key = ((review.product_id or '').strip(), normalized_content)
+        review_detail = {
+            'id': review.id,
+            'product_id': (review.product_id or '').strip(),
+            'product_name': (review.product_name or '').strip(),
+            'content': (review.content or '').strip(),
+            'rating': review.rating,
+            'review_time': format_datetime_value(review.review_time)
+        }
+
+        if dedup_key not in groups:
+            groups[dedup_key] = {
+                'product_id': (review.product_id or '').strip(),
+                'keep_review_id': review.id,
+                'all_review_ids': [review.id],
+                'all_reviews': [review_detail],
+                'sample_content': (review.content or '').strip()[:80]
+            }
+            ordered_keys.append(dedup_key)
+        else:
+            groups[dedup_key]['all_review_ids'].append(review.id)
+            groups[dedup_key]['all_reviews'].append(review_detail)
+
+    all_duplicate_groups = []
+    duplicate_ids = []
+
+    for key in ordered_keys:
+        group = groups[key]
+        if len(group['all_review_ids']) <= 1:
+            continue
+
+        duplicate_review_ids = group['all_review_ids'][1:]
+        duplicate_ids.extend(duplicate_review_ids)
+
+        all_duplicate_groups.append({
+            'product_id': group['product_id'] or '-',
+            'sample_content': group['sample_content'],
+            'keep_review_id': group['keep_review_id'],
+            'duplicate_review_ids': duplicate_review_ids,
+            'total_count': len(group['all_review_ids']),
+            'delete_count': len(duplicate_review_ids),
+            'all_reviews': group['all_reviews']
+        })
+
+    all_duplicate_groups.sort(key=lambda item: item['delete_count'], reverse=True)
+
+    return {
+        'duplicate_ids': duplicate_ids,
+        'duplicate_groups_total': len(all_duplicate_groups),
+        'preview_groups': all_duplicate_groups[:limit]
+    }
 
 
 # ============ 装饰器 ============
@@ -250,27 +471,26 @@ def get_user_info():
 @app.route('/api/user/password', methods=['PUT'])
 @login_required
 def change_password():
-    """修改密码"""
+    """修改当前用户密码"""
     data = request.get_json()
     old_password = data.get('old_password', '').strip()
     new_password = data.get('new_password', '').strip()
-    
+
     if not old_password or not new_password:
         return jsonify({'code': 400, 'message': '旧密码和新密码不能为空'}), 400
-    
+
     if len(new_password) < 6:
         return jsonify({'code': 400, 'message': '新密码长度至少6个字符'}), 400
-    
+
     db = SessionLocal()
     try:
         user = db.get(User, session['user_id'])
-        
         if not user.check_password(old_password):
             return jsonify({'code': 400, 'message': '旧密码错误'}), 400
-        
+
         user.set_password(new_password)
         db.commit()
-        
+
         return jsonify({'code': 200, 'message': '密码修改成功'})
     except Exception as e:
         db.rollback()
@@ -280,7 +500,6 @@ def change_password():
 
 
 # ============ 公共接口 - 评论相关 ============
-
 @app.route('/api/reviews', methods=['GET'])
 @login_required
 def get_reviews():
@@ -394,6 +613,145 @@ def delete_review(review_id):
     except Exception as e:
         db.rollback()
         return jsonify({'code': 500, 'message': f'删除失败: {str(e)}'}), 500
+    finally:
+        db.close()
+
+
+@app.route('/api/reviews/delete-duplicates', methods=['POST'])
+@login_required
+def delete_duplicate_reviews():
+    """删除重复评论，保留每组首条记录。"""
+    payload = request.get_json(silent=True) or {}
+    product_id = str(payload.get('product_id', '')).strip()
+    product_name = str(payload.get('product_name', '')).strip()
+    start_time = str(payload.get('start_time', '')).strip()
+    end_time = str(payload.get('end_time', '')).strip()
+
+    db = SessionLocal()
+    try:
+        query = db.query(Review)
+
+        if product_id:
+            query = query.filter(Review.product_id.like(f'%{product_id}%'))
+        if product_name:
+            query = query.filter(Review.product_name.like(f'%{product_name}%'))
+        if start_time:
+            query = query.filter(Review.review_time >= start_time)
+        if end_time:
+            query = query.filter(Review.review_time <= end_time)
+
+        reviews = query.order_by(Review.id.asc()).all()
+        if not reviews:
+            return jsonify({
+                'code': 200,
+                'message': '当前范围暂无评论，无需去重',
+                'data': {
+                    'input_count': 0,
+                    'deleted_count': 0,
+                    'duplicate_groups': 0,
+                    'remaining_count': 0
+                }
+            })
+
+        dedup_result = analyze_duplicate_reviews(reviews, preview_limit=10)
+        duplicate_ids = dedup_result['duplicate_ids']
+        duplicate_groups = dedup_result['duplicate_groups_total']
+
+        if not duplicate_ids:
+            return jsonify({
+                'code': 200,
+                'message': '未发现重复评论',
+                'data': {
+                    'input_count': len(reviews),
+                    'deleted_count': 0,
+                    'duplicate_groups': 0,
+                    'remaining_count': len(reviews)
+                }
+            })
+
+        db.query(Sentiment).filter(Sentiment.review_id.in_(duplicate_ids)).delete(synchronize_session=False)
+        db.query(ReviewTopic).filter(ReviewTopic.review_id.in_(duplicate_ids)).delete(synchronize_session=False)
+        deleted_count = db.query(Review).filter(Review.id.in_(duplicate_ids)).delete(synchronize_session=False)
+        db.commit()
+
+        return jsonify({
+            'code': 200,
+            'message': f'成功删除 {deleted_count} 条重复评论',
+            'data': {
+                'input_count': len(reviews),
+                'deleted_count': int(deleted_count),
+                'duplicate_groups': duplicate_groups,
+                'remaining_count': len(reviews) - int(deleted_count)
+            }
+        })
+    except Exception as e:
+        db.rollback()
+        return jsonify({'code': 500, 'message': f'删除重复评论失败: {str(e)}'}), 500
+    finally:
+        db.close()
+
+
+@app.route('/api/reviews/preview-duplicates', methods=['POST'])
+@login_required
+def preview_duplicate_reviews():
+    """仅预览重复评论分组，不执行删除。"""
+    payload = request.get_json(silent=True) or {}
+    product_id = str(payload.get('product_id', '')).strip()
+    product_name = str(payload.get('product_name', '')).strip()
+    start_time = str(payload.get('start_time', '')).strip()
+    end_time = str(payload.get('end_time', '')).strip()
+    preview_limit = int(payload.get('preview_limit', 10) or 10)
+    preview_limit = max(1, min(preview_limit, 30))
+
+    db = SessionLocal()
+    try:
+        query = db.query(Review)
+
+        if product_id:
+            query = query.filter(Review.product_id.like(f'%{product_id}%'))
+        if product_name:
+            query = query.filter(Review.product_name.like(f'%{product_name}%'))
+        if start_time:
+            query = query.filter(Review.review_time >= start_time)
+        if end_time:
+            query = query.filter(Review.review_time <= end_time)
+
+        reviews = query.order_by(Review.id.asc()).all()
+        if not reviews:
+            return jsonify({
+                'code': 200,
+                'message': '当前范围暂无评论',
+                'data': {
+                    'input_count': 0,
+                    'duplicate_count': 0,
+                    'duplicate_groups': 0,
+                    'remaining_count': 0,
+                    'preview_groups': [],
+                    'preview_limit': preview_limit
+                }
+            })
+
+        dedup_result = analyze_duplicate_reviews(reviews, preview_limit=preview_limit)
+        duplicate_ids = dedup_result['duplicate_ids']
+        duplicate_groups = dedup_result['duplicate_groups_total']
+        preview_groups = dedup_result['preview_groups']
+
+        message = '未发现重复评论'
+        if duplicate_groups > 0:
+            message = f'检测到 {duplicate_groups} 个重复组，共 {len(duplicate_ids)} 条可删除重复评论'
+
+        return jsonify({
+            'code': 200,
+            'message': message,
+            'data': {
+                'input_count': len(reviews),
+                'duplicate_count': len(duplicate_ids),
+                'duplicate_groups': duplicate_groups,
+                'remaining_count': len(reviews) - len(duplicate_ids),
+                'preview_groups': preview_groups,
+                'preview_limit': preview_limit
+            }
+        })
     finally:
         db.close()
 
@@ -752,6 +1110,11 @@ def extract_topics():
 
         if not topics:
             return jsonify({'code': 400, 'message': '主题提取失败，文本数据不足或过于稀疏'}), 400
+
+        # 方案2：每次提取前清理历史主题，仅保留本次提取结果
+        db.query(ReviewTopic).delete()
+        db.query(Topic).delete()
+        db.flush()
         
         # 保存主题
         created_topics = []
@@ -772,9 +1135,6 @@ def extract_topics():
             })
 
         db.flush()
-
-        # 清理旧的评论主题关联，避免历史残留导致统计混乱
-        db.query(ReviewTopic).delete()
 
         sentiment_map = {
             item.review_id: item.sentiment
@@ -884,44 +1244,272 @@ def get_topic_stats():
 @app.route('/api/export/excel', methods=['GET'])
 @login_required
 def export_excel():
-    """导出评论与情感分析结果为Excel。"""
+    """导出唯一综合文件（全量分析结果）为Excel。"""
     db = SessionLocal()
     try:
         # 获取评论及其情感分析结果（包含未分析评论）
         results = db.query(Review, Sentiment).outerjoin(Sentiment, Sentiment.review_id == Review.id).all()
-        
+
         if not results:
             return jsonify({'code': 400, 'message': '没有可导出的数据'}), 400
-        
+
+        # 构建评论主主题映射（概率最高主题）
+        dominant_topic_rows = (
+            db.query(ReviewTopic.review_id, Topic.topic_name, ReviewTopic.probability)
+            .join(Topic, Topic.id == ReviewTopic.topic_id)
+            .order_by(ReviewTopic.review_id.asc(), ReviewTopic.probability.desc())
+            .all()
+        )
+        dominant_topic_map = {}
+        for row in dominant_topic_rows:
+            if row.review_id not in dominant_topic_map:
+                dominant_topic_map[row.review_id] = {
+                    'topic_name': row.topic_name,
+                    'probability': round(safe_float(row.probability), 4)
+                }
+
         # 构建数据
-        data = []
+        detail_rows = []
+        sentiment_counter = Counter()
+        confidence_values = []
         for review, sentiment in results:
-            sentiment_label = sentiment.sentiment if sentiment else '未分析'
+            sentiment_code = sentiment.sentiment if sentiment else 'unlabeled'
+            sentiment_label = format_sentiment_label(sentiment.sentiment if sentiment else None)
             confidence = safe_float(sentiment.confidence, None) if sentiment else None
-            data.append({
+            dominant_topic = dominant_topic_map.get(review.id, {})
+            topic_prob = dominant_topic.get('probability')
+
+            if sentiment and sentiment.sentiment in ('positive', 'negative', 'neutral'):
+                sentiment_counter[sentiment.sentiment] += 1
+            if confidence is not None:
+                confidence_values.append(confidence)
+
+            detail_rows.append({
                 '评论ID': review.id,
                 '商品ID': review.product_id,
                 '商品名称': review.product_name,
                 '评论内容': review.content,
+                '评论长度': len((review.content or '').strip()),
                 '评分': review.rating,
                 '评论时间': format_datetime_value(review.review_time),
+                '入库时间': format_datetime_value(review.create_time),
                 '数据来源': review.source,
+                '情感标签': sentiment_label,
                 '情感倾向': sentiment_label,
-                '置信度': round(confidence, 4) if confidence is not None else ''
+                '情感代码': sentiment_code,
+                '置信度': round(confidence, 4) if confidence is not None else '',
+                '主主题': dominant_topic.get('topic_name', '未归类'),
+                '主题概率': topic_prob if topic_prob is not None else ''
             })
-        
-        df = pd.DataFrame(data)
-        
+
+        detail_df = pd.DataFrame(detail_rows)
+
+        total_reviews = len(results)
+        analyzed_count = sum(sentiment_counter.values())
+        unlabeled_count = total_reviews - analyzed_count
+
+        positive_count = sentiment_counter.get('positive', 0)
+        negative_count = sentiment_counter.get('negative', 0)
+        neutral_count = sentiment_counter.get('neutral', 0)
+        positive_ratio = round((positive_count / analyzed_count) * 100, 2) if analyzed_count else 0
+        negative_ratio = round((negative_count / analyzed_count) * 100, 2) if analyzed_count else 0
+        neutral_ratio = round((neutral_count / analyzed_count) * 100, 2) if analyzed_count else 0
+        avg_confidence = round(sum(confidence_values) / len(confidence_values), 4) if confidence_values else ''
+        min_confidence = round(min(confidence_values), 4) if confidence_values else ''
+        max_confidence = round(max(confidence_values), 4) if confidence_values else ''
+
+        summary_rows = [
+            {'指标': '导出时间', '数值': datetime.now().strftime('%Y-%m-%d %H:%M:%S')},
+            {'指标': '评论总数', '数值': total_reviews},
+            {'指标': '已分析评论数', '数值': analyzed_count},
+            {'指标': '未分析评论数', '数值': unlabeled_count},
+            {'指标': '正面评论数', '数值': positive_count},
+            {'指标': '负面评论数', '数值': negative_count},
+            {'指标': '中性评论数', '数值': neutral_count},
+            {'指标': '正面占比(%)', '数值': positive_ratio},
+            {'指标': '负面占比(%)', '数值': negative_ratio},
+            {'指标': '中性占比(%)', '数值': neutral_ratio},
+            {'指标': '平均置信度', '数值': avg_confidence},
+            {'指标': '最低置信度', '数值': min_confidence},
+            {'指标': '最高置信度', '数值': max_confidence}
+        ]
+        summary_df = pd.DataFrame(summary_rows)
+
+        topic_summaries = build_topic_summary(db)
+        topic_df = pd.DataFrame([
+            {
+                '主题ID': item['topic_id'],
+                '主题名称': item['topic_name'] or f"主题{index + 1}",
+                '关键词': item['keywords_text'],
+                '覆盖评论数': item['review_count'],
+                '评论覆盖率(%)': item['coverage_rate'],
+                '正面': item['sentiment_distribution']['positive'],
+                '负面': item['sentiment_distribution']['negative'],
+                '中性': item['sentiment_distribution']['neutral'],
+                '负面占比(%)': item['negative_rate'],
+                '代表观点': ' | '.join([op['content'] for op in item['representative_opinions']]),
+                '创建时间': item['create_time']
+            }
+            for index, item in enumerate(topic_summaries)
+        ])
+
+        topic_opinion_rows = []
+        for topic in topic_summaries:
+            opinions = topic.get('representative_opinions', [])
+            if not opinions:
+                topic_opinion_rows.append({
+                    '主题名称': topic.get('topic_name', ''),
+                    '观点序号': '',
+                    '关联强度': '',
+                    '观点内容': '暂无代表观点'
+                })
+                continue
+
+            for idx, opinion in enumerate(opinions, 1):
+                topic_opinion_rows.append({
+                    '主题名称': topic.get('topic_name', ''),
+                    '观点序号': idx,
+                    '关联强度': opinion.get('relevance', ''),
+                    '观点内容': opinion.get('content', '')
+                })
+        topic_opinion_df = pd.DataFrame(topic_opinion_rows)
+
+        stopwords = load_stopwords(db)
+        keyword_counter = Counter()
+        for review, _ in results:
+            cleaned = preprocess_review_text(review.content)
+            if not cleaned:
+                continue
+            keyword_counter.update(tokenize_for_analysis(cleaned, stopwords))
+
+        keyword_total = sum(keyword_counter.values())
+        keyword_df = pd.DataFrame([
+            {
+                '排名': idx,
+                '关键词': word,
+                '词频': count,
+                '占比(%)': round((count / keyword_total) * 100, 2) if keyword_total else 0
+            }
+            for idx, (word, count) in enumerate(keyword_counter.most_common(50), 1)
+        ])
+
+        risk_topics = [
+            topic for topic in topic_summaries
+            if topic['sentiment_distribution']['negative'] >= 2 or topic['negative_rate'] >= 40
+        ]
+        opportunity_topics = [
+            topic for topic in topic_summaries
+            if topic['sentiment_distribution']['positive'] >= 2 and topic['negative_rate'] <= 20
+        ]
+
+        risk_text = '；'.join([
+            f"{topic.get('topic_name')} (负面占比 {topic.get('negative_rate', 0)}%)"
+            for topic in risk_topics[:5]
+        ]) or '暂无明显高风险主题'
+
+        opportunity_text = '；'.join([
+            f"{topic.get('topic_name')} (正向反馈较集中)"
+            for topic in opportunity_topics[:5]
+        ]) or '暂无明显机会主题'
+
+        top_keywords_text = '、'.join([word for word, _ in keyword_counter.most_common(10)]) or '暂无关键词'
+
+        report_lines = [
+            '电商评论分析全量导出报告',
+            f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            '',
+            '一、总体情况',
+            f"- 评论总数：{total_reviews}",
+            f"- 已分析评论：{analyzed_count}",
+            f"- 未分析评论：{unlabeled_count}",
+            f"- 情感分布：正面 {positive_count}（{positive_ratio}%）/ 负面 {negative_count}（{negative_ratio}%）/ 中性 {neutral_count}（{neutral_ratio}%）",
+            f"- 置信度：平均 {avg_confidence if avg_confidence != '' else '-'}，区间 {min_confidence if min_confidence != '' else '-'} ~ {max_confidence if max_confidence != '' else '-'}",
+            '',
+            '二、关键词与主题',
+            f"- 高频关键词（Top10）：{top_keywords_text}",
+            f"- 主题数量：{len(topic_summaries)}",
+            f"- 风险主题：{risk_text}",
+            f"- 机会主题：{opportunity_text}",
+            '',
+            '三、建议动作',
+            '1. 优先处理负面占比高的主题，定位质量、物流与售后问题。',
+            '2. 跟踪风险主题在下一轮分析中的负面占比变化。',
+            '3. 将高频正向关键词用于商品卖点文案与投放优化。'
+        ]
+        report_df = pd.DataFrame({'报告内容': report_lines})
+
+        chart_df = pd.DataFrame([
+            {'情感类别': '正面', '评论数': positive_count},
+            {'情感类别': '负面', '评论数': negative_count},
+            {'情感类别': '中性', '评论数': neutral_count}
+        ])
+
         # 生成Excel
         output = io.BytesIO()
-        df.to_excel(output, index=False, engine='openpyxl')
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            report_df.to_excel(writer, sheet_name='分析报告', index=False)
+            detail_df.to_excel(writer, sheet_name='评论明细', index=False)
+            summary_df.to_excel(writer, sheet_name='统计摘要', index=False)
+            if not topic_df.empty:
+                topic_df.to_excel(writer, sheet_name='主题统计', index=False)
+            if not topic_opinion_df.empty:
+                topic_opinion_df.to_excel(writer, sheet_name='主题观点', index=False)
+            if not keyword_df.empty:
+                keyword_df.to_excel(writer, sheet_name='高频关键词', index=False)
+            chart_df.to_excel(writer, sheet_name='情感图表', index=False)
+
+            # 在同一导出文件中生成饼图和柱状图
+            from openpyxl.chart import PieChart, BarChart, Reference
+            from openpyxl.chart.series import DataPoint
+
+            chart_ws = writer.sheets['情感图表']
+            data_ref = Reference(chart_ws, min_col=2, min_row=1, max_row=4)
+            category_ref = Reference(chart_ws, min_col=1, min_row=2, max_row=4)
+            sentiment_colors = ['52C41A', 'FF4D4F', 'FAAD14']
+
+            pie_chart = PieChart()
+            pie_chart.title = '情感分布饼状图'
+            pie_chart.add_data(data_ref, titles_from_data=True)
+            pie_chart.set_categories(category_ref)
+            pie_chart.height = 9
+            pie_chart.width = 12
+
+            # 与前端图表保持一致：正面绿、负面红、中性黄
+            pie_series = pie_chart.series[0]
+            pie_series.dPt = []
+            for idx, color in enumerate(sentiment_colors):
+                point = DataPoint(idx=idx)
+                point.graphicalProperties.solidFill = color
+                point.graphicalProperties.line.solidFill = color
+                pie_series.dPt.append(point)
+
+            chart_ws.add_chart(pie_chart, 'D2')
+
+            bar_chart = BarChart()
+            bar_chart.title = '情感分布柱状图'
+            bar_chart.y_axis.title = '评论数'
+            bar_chart.x_axis.title = '情感类别'
+            bar_chart.add_data(data_ref, titles_from_data=True)
+            bar_chart.set_categories(category_ref)
+            bar_chart.height = 9
+            bar_chart.width = 12
+
+            bar_series = bar_chart.series[0]
+            bar_series.dPt = []
+            for idx, color in enumerate(sentiment_colors):
+                point = DataPoint(idx=idx)
+                point.graphicalProperties.solidFill = color
+                point.graphicalProperties.line.solidFill = color
+                bar_series.dPt.append(point)
+
+            chart_ws.add_chart(bar_chart, 'D20')
         output.seek(0)
         
         return send_file(
             output,
             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             as_attachment=True,
-            download_name=f'评论与分析结果_{datetime.now().strftime("%Y%m%d_%H%M%S")}.xlsx'
+            download_name=f'评论分析全量导出_{datetime.now().strftime("%Y%m%d_%H%M%S")}.xlsx'
         )
     except Exception as e:
         return jsonify({'code': 500, 'message': f'导出失败: {str(e)}'}), 500
@@ -932,30 +1520,45 @@ def export_excel():
 @app.route('/api/export/topics', methods=['GET'])
 @login_required
 def export_topics_csv():
-    """导出主题关键词为CSV。"""
+    """导出主题关键词及主题洞察为CSV。"""
     db = SessionLocal()
     try:
-        topics = db.query(Topic).order_by(Topic.create_time.desc()).all()
-        if not topics:
+        topic_summaries = build_topic_summary(db)
+        if not topic_summaries:
             return jsonify({'code': 400, 'message': '没有可导出的主题数据'}), 400
 
         output_text = io.StringIO()
         writer = csv.writer(output_text)
-        writer.writerow(['主题ID', '主题名称', '关键词', '创建时间'])
+        writer.writerow([
+            '主题ID',
+            '主题名称',
+            '关键词',
+            '覆盖评论数',
+            '评论覆盖率(%)',
+            '正面',
+            '负面',
+            '中性',
+            '负面占比(%)',
+            '代表观点',
+            '创建时间'
+        ])
 
-        for topic in topics:
-            topic_dict = topic.to_dict()
-            keywords = topic_dict.get('keywords', [])
-            if isinstance(keywords, list):
-                keywords_text = '、'.join([str(k) for k in keywords])
-            else:
-                keywords_text = str(keywords)
+        for topic in topic_summaries:
+            opinions_text = ' | '.join([op.get('content', '') for op in topic.get('representative_opinions', [])])
+            sentiment_dist = topic.get('sentiment_distribution', {})
 
             writer.writerow([
-                topic.id,
-                topic.topic_name,
-                keywords_text,
-                format_datetime_value(topic.create_time)
+                topic.get('topic_id'),
+                topic.get('topic_name'),
+                topic.get('keywords_text', ''),
+                topic.get('review_count', 0),
+                topic.get('coverage_rate', 0),
+                sentiment_dist.get('positive', 0),
+                sentiment_dist.get('negative', 0),
+                sentiment_dist.get('neutral', 0),
+                topic.get('negative_rate', 0),
+                opinions_text,
+                topic.get('create_time', '')
             ])
 
         csv_bytes = io.BytesIO(output_text.getvalue().encode('utf-8-sig'))
@@ -974,26 +1577,61 @@ def export_topics_csv():
 @app.route('/api/export/report', methods=['POST'])
 @login_required
 def export_analysis_report():
-    """生成并导出简要分析报告（Markdown）。"""
+    """生成并导出增强版分析报告（Markdown）。"""
     payload = request.get_json(silent=True) or {}
     now_text = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
     db = SessionLocal()
     try:
-        # 统计信息
-        stats = payload.get('stats') or {}
-        if not stats:
-            sentiments = db.query(Sentiment).all()
-            calc_stats = {'positive': 0, 'negative': 0, 'neutral': 0}
-            for s in sentiments:
-                if s.sentiment in calc_stats:
-                    calc_stats[s.sentiment] += 1
-            calc_stats['total'] = sum(calc_stats.values())
-            stats = calc_stats
+        from sqlalchemy import func
 
-        # 关键词
+        input_stats = payload.get('stats') or {}
+
+        review_total = db.query(func.count(Review.id)).scalar() or 0
+        sentiment_rows = db.query(Sentiment.sentiment, Sentiment.confidence).all()
+
+        sentiment_stats = {'positive': 0, 'negative': 0, 'neutral': 0}
+        confidence_values = []
+        for sentiment, confidence in sentiment_rows:
+            if sentiment in sentiment_stats:
+                sentiment_stats[sentiment] += 1
+            confidence_value = safe_float(confidence, None)
+            if confidence_value is not None:
+                confidence_values.append(confidence_value)
+
+        analyzed_total = sum(sentiment_stats.values())
+        if analyzed_total == 0 and input_stats:
+            sentiment_stats['positive'] = int(input_stats.get('positive', 0) or 0)
+            sentiment_stats['negative'] = int(input_stats.get('negative', 0) or 0)
+            sentiment_stats['neutral'] = int(input_stats.get('neutral', 0) or 0)
+            analyzed_total = sum(sentiment_stats.values())
+
+        if review_total == 0 and input_stats:
+            review_total = int(input_stats.get('total', analyzed_total) or analyzed_total)
+
+        unlabeled_total = max(review_total - analyzed_total, 0)
+
+        def percent(value, base):
+            return round((value / base) * 100, 2) if base else 0
+
+        positive_ratio = percent(sentiment_stats['positive'], analyzed_total)
+        negative_ratio = percent(sentiment_stats['negative'], analyzed_total)
+        neutral_ratio = percent(sentiment_stats['neutral'], analyzed_total)
+
+        avg_confidence = round(sum(confidence_values) / len(confidence_values), 4) if confidence_values else None
+        min_confidence = round(min(confidence_values), 4) if confidence_values else None
+        max_confidence = round(max(confidence_values), 4) if confidence_values else None
+
         keywords_payload = payload.get('keywords') or []
-        if not keywords_payload:
+        normalized_keywords = []
+        if keywords_payload:
+            for item in keywords_payload:
+                word = str(item.get('word') or item.get('name') or '').strip()
+                count = int(safe_float(item.get('count', item.get('value', 0)), 0))
+                if word and count > 0:
+                    normalized_keywords.append({'word': word, 'count': count})
+
+        if not normalized_keywords:
             stopwords = load_stopwords(db)
             keyword_counter = Counter()
             reviews = db.query(Review).order_by(Review.create_time.desc()).limit(3000).all()
@@ -1002,53 +1640,129 @@ def export_analysis_report():
                 if not cleaned:
                     continue
                 keyword_counter.update(tokenize_for_analysis(cleaned, stopwords))
-            keywords_payload = [{'word': w, 'count': c} for w, c in keyword_counter.most_common(20)]
+            normalized_keywords = [{'word': w, 'count': c} for w, c in keyword_counter.most_common(20)]
 
-        # 主题
-        topics_payload = payload.get('topics') or []
-        if not topics_payload:
-            topics_payload = [t.to_dict() for t in db.query(Topic).order_by(Topic.create_time.desc()).limit(10).all()]
+        keyword_total = sum(item['count'] for item in normalized_keywords)
+
+        topic_summaries = build_topic_summary(db, limit=10)
+        if not topic_summaries:
+            topics_payload = payload.get('topics') or []
+            for index, topic in enumerate(topics_payload, 1):
+                keywords = topic.get('keywords', [])
+                keyword_list = keywords if isinstance(keywords, list) else parse_topic_keywords(str(keywords))
+                topic_summaries.append({
+                    'topic_id': topic.get('id', index),
+                    'topic_name': topic.get('topic_name') or f'主题{index}',
+                    'keywords': keyword_list,
+                    'keywords_text': '、'.join([str(item) for item in keyword_list]),
+                    'review_count': int(topic.get('review_count', 0) or 0),
+                    'coverage_rate': 0,
+                    'sentiment_distribution': topic.get('sentiment_distribution') or {'positive': 0, 'negative': 0, 'neutral': 0},
+                    'analyzed_count': 0,
+                    'negative_rate': 0,
+                    'representative_opinions': topic.get('representative_opinions') or [],
+                    'create_time': topic.get('create_time') or ''
+                })
+
+        risk_topics = [
+            topic for topic in topic_summaries
+            if topic['sentiment_distribution']['negative'] >= 2 or topic['negative_rate'] >= 40
+        ]
+        opportunity_topics = [
+            topic for topic in topic_summaries
+            if topic['sentiment_distribution']['positive'] >= 2 and topic['negative_rate'] <= 20
+        ]
 
         lines = [
             '# 电商评论挖掘分析报告',
             '',
-            f'- 生成时间: {now_text}',
-            f'- 评论总量: {stats.get("total", 0)}',
-            f'- 正面评论: {stats.get("positive", 0)}',
-            f'- 负面评论: {stats.get("negative", 0)}',
-            f'- 中性评论: {stats.get("neutral", 0)}',
+            f'生成时间：{now_text}',
             '',
-            '## 高频关键词',
-            ''
+            '## 1. 数据概览',
+            '',
+            f'- 评论总量：{review_total}',
+            f'- 已分析评论：{analyzed_total}',
+            f'- 未分析评论：{unlabeled_total}',
+            f'- 正面评论：{sentiment_stats["positive"]}（{positive_ratio}%）',
+            f'- 负面评论：{sentiment_stats["negative"]}（{negative_ratio}%）',
+            f'- 中性评论：{sentiment_stats["neutral"]}（{neutral_ratio}%）'
         ]
 
-        if keywords_payload:
-            for idx, item in enumerate(keywords_payload[:20], 1):
-                lines.append(f'{idx}. {item.get("word", "-")} ({item.get("count", 0)})')
+        if avg_confidence is not None:
+            lines.extend([
+                f'- 平均置信度：{avg_confidence}',
+                f'- 置信度区间：{min_confidence} ~ {max_confidence}'
+            ])
+
+        lines.extend([
+            '',
+            '## 2. 高频关键词（Top 20）',
+            '',
+            '| 排名 | 关键词 | 词频 | 占比 |',
+            '| --- | --- | --- | --- |'
+        ])
+
+        if normalized_keywords:
+            for idx, item in enumerate(normalized_keywords[:20], 1):
+                ratio = percent(item['count'], keyword_total)
+                lines.append(f'| {idx} | {item["word"]} | {item["count"]} | {ratio}% |')
         else:
-            lines.append('暂无关键词数据')
+            lines.append('| - | 暂无关键词数据 | 0 | 0% |')
 
-        lines.extend(['', '## 主题与观点', ''])
+        lines.extend(['', '## 3. 主题洞察', ''])
 
-        if topics_payload:
-            for idx, topic in enumerate(topics_payload, 1):
+        if topic_summaries:
+            for idx, topic in enumerate(topic_summaries, 1):
                 topic_name = topic.get('topic_name') or f'主题{idx}'
-                keywords = topic.get('keywords', [])
-                if isinstance(keywords, list):
-                    keyword_text = '、'.join([str(k) for k in keywords])
-                else:
-                    keyword_text = str(keywords)
-                lines.append(f'### {idx}. {topic_name}')
-                lines.append(f'- 关键词: {keyword_text or "暂无"}')
+                sentiment_dist = topic.get('sentiment_distribution', {'positive': 0, 'negative': 0, 'neutral': 0})
+                lines.append(f'### 3.{idx} {topic_name}')
+                lines.append(f'- 关键词：{topic.get("keywords_text") or "暂无"}')
+                lines.append(f'- 覆盖评论：{topic.get("review_count", 0)}（覆盖率 {topic.get("coverage_rate", 0)}%）')
+                lines.append(
+                    f'- 主题情感：正面 {sentiment_dist.get("positive", 0)} / '
+                    f'负面 {sentiment_dist.get("negative", 0)} / '
+                    f'中性 {sentiment_dist.get("neutral", 0)}'
+                )
+                lines.append(f'- 负面占比：{topic.get("negative_rate", 0)}%')
 
                 opinions = topic.get('representative_opinions') or []
                 if opinions:
-                    lines.append('- 代表性观点:')
+                    lines.append('- 代表观点：')
                     for opinion in opinions[:3]:
-                        lines.append(f'  - {opinion.get("content", "")[:120]}')
+                        lines.append(f'  - {str(opinion.get("content", ""))[:120]}')
                 lines.append('')
         else:
             lines.append('暂无主题数据')
+
+        lines.extend(['', '## 4. 风险与机会', ''])
+
+        if risk_topics:
+            lines.append('- 重点风险主题：')
+            for topic in risk_topics[:3]:
+                lines.append(
+                    f'  - {topic.get("topic_name")}: 负面占比 {topic.get("negative_rate", 0)}%，'
+                    f'建议优先排查质量、物流或售后相关问题。'
+                )
+        else:
+            lines.append('- 当前未发现明显高风险主题。')
+
+        if opportunity_topics:
+            lines.append('- 机会主题：')
+            for topic in opportunity_topics[:3]:
+                lines.append(
+                    f'  - {topic.get("topic_name")}: 口碑较好，可在商品详情与投放文案中强化相关卖点。'
+                )
+        else:
+            lines.append('- 暂无可识别的高潜机会主题。')
+
+        lines.extend([
+            '',
+            '## 5. 建议动作',
+            '',
+            '1. 针对负面占比较高的主题建立问题工单，分配到品控与客服团队闭环处理。',
+            '2. 在下一轮分析中重点跟踪风险主题负面占比变化，验证整改效果。',
+            '3. 将高正面主题关键词沉淀为卖点词库，用于详情页优化与营销素材。'
+        ])
 
         report_content = '\n'.join(lines)
         report_buffer = io.BytesIO(report_content.encode('utf-8'))
@@ -1424,12 +2138,12 @@ def reset_user_password(user_id):
         db.close()
 
 
-# ============ 管理员接口 - 数据导入 ============
+# ============ 公共接口 - 数据导入 ============
 
 @app.route('/api/reviews/import', methods=['POST'])
-@admin_required
+@login_required
 def import_reviews():
-    """导入评论数据（仅管理员）"""
+    """导入评论数据"""
     if 'file' not in request.files:
         return jsonify({'code': 400, 'message': '请上传文件'}), 400
     
@@ -1495,7 +2209,7 @@ def import_reviews():
 
 
 @app.route('/api/reviews/clear', methods=['DELETE'])
-@admin_required
+@login_required
 def clear_reviews():
     """清空评论数据"""
     db = SessionLocal()
@@ -1516,137 +2230,6 @@ def clear_reviews():
         db.close()
 
 
-# ============ 管理员接口 - 词典管理 ============
-
-@app.route('/api/admin/dictionary', methods=['GET'])
-@admin_required
-def get_dictionary():
-    """获取自定义词典"""
-    db = SessionLocal()
-    try:
-        words = db.query(Dictionary).order_by(Dictionary.create_time.desc()).all()
-        return jsonify({
-            'code': 200,
-            'data': [w.to_dict() for w in words]
-        })
-    finally:
-        db.close()
-
-
-@app.route('/api/admin/dictionary', methods=['POST'])
-@admin_required
-def add_dictionary_word():
-    """添加词典词条"""
-    data = request.get_json()
-    word = data.get('word', '').strip()
-    word_type = data.get('word_type', 'custom').strip()
-    
-    if not word:
-        return jsonify({'code': 400, 'message': '词条不能为空'}), 400
-    
-    db = SessionLocal()
-    try:
-        if db.query(Dictionary).filter_by(word=word).first():
-            return jsonify({'code': 400, 'message': '词条已存在'}), 400
-        
-        dict_word = Dictionary(word=word, word_type=word_type)
-        db.add(dict_word)
-        db.commit()
-        
-        return jsonify({'code': 200, 'message': '词条添加成功'})
-    except Exception as e:
-        db.rollback()
-        return jsonify({'code': 500, 'message': f'添加失败: {str(e)}'}), 500
-    finally:
-        db.close()
-
-
-@app.route('/api/admin/dictionary/<int:word_id>', methods=['DELETE'])
-@admin_required
-def delete_dictionary_word(word_id):
-    """删除词典词条"""
-    db = SessionLocal()
-    try:
-        word = db.get(Dictionary, word_id)
-        if not word:
-            return jsonify({'code': 404, 'message': '词条不存在'}), 404
-        
-        db.delete(word)
-        db.commit()
-        
-        return jsonify({'code': 200, 'message': '词条删除成功'})
-    except Exception as e:
-        db.rollback()
-        return jsonify({'code': 500, 'message': f'删除失败: {str(e)}'}), 500
-    finally:
-        db.close()
-
-
-# ============ 管理员接口 - 停用词管理 ============
-
-@app.route('/api/admin/stopwords', methods=['GET'])
-@admin_required
-def get_stopwords():
-    """获取停用词列表"""
-    db = SessionLocal()
-    try:
-        words = db.query(Stopword).order_by(Stopword.create_time.desc()).all()
-        return jsonify({
-            'code': 200,
-            'data': [w.to_dict() for w in words]
-        })
-    finally:
-        db.close()
-
-
-@app.route('/api/admin/stopwords', methods=['POST'])
-@admin_required
-def add_stopword():
-    """添加停用词"""
-    data = request.get_json()
-    word = data.get('word', '').strip()
-    
-    if not word:
-        return jsonify({'code': 400, 'message': '停用词不能为空'}), 400
-    
-    db = SessionLocal()
-    try:
-        if db.query(Stopword).filter_by(word=word).first():
-            return jsonify({'code': 400, 'message': '停用词已存在'}), 400
-        
-        stopword = Stopword(word=word)
-        db.add(stopword)
-        db.commit()
-        
-        return jsonify({'code': 200, 'message': '停用词添加成功'})
-    except Exception as e:
-        db.rollback()
-        return jsonify({'code': 500, 'message': f'添加失败: {str(e)}'}), 500
-    finally:
-        db.close()
-
-
-@app.route('/api/admin/stopwords/<int:word_id>', methods=['DELETE'])
-@admin_required
-def delete_stopword(word_id):
-    """删除停用词"""
-    db = SessionLocal()
-    try:
-        word = db.get(Stopword, word_id)
-        if not word:
-            return jsonify({'code': 404, 'message': '停用词不存在'}), 404
-        
-        db.delete(word)
-        db.commit()
-        
-        return jsonify({'code': 200, 'message': '停用词删除成功'})
-    except Exception as e:
-        db.rollback()
-        return jsonify({'code': 500, 'message': f'删除失败: {str(e)}'}), 500
-    finally:
-        db.close()
-
-
 # ============ 爬虫接口（管理员） ============
 
 # 全局爬虫状态
@@ -1656,22 +2239,28 @@ crawler_status = {
     'message': '',
     'total': 0,
     'current': 0,
-    'user_id': 1  # 保存用户ID供线程使用
+    'user_id': 1,  # 保存用户ID供线程使用
+    'logs': [],
+    'last_log': '',
 }
 
 
 @app.route('/api/admin/crawler/status', methods=['GET'])
-@admin_required
+@login_required
 def get_crawler_status():
     """获取爬虫状态"""
+    with crawler_status_lock:
+        status = dict(crawler_status)
+        status['logs'] = list(crawler_status.get('logs', []))
+
     return jsonify({
         'code': 200,
-        'data': crawler_status
+        'data': status
     })
 
 
 @app.route('/api/admin/crawler/crawl', methods=['POST'])
-@admin_required
+@login_required
 def start_crawl():
     """启动爬虫"""
     global crawler_status
@@ -1696,6 +2285,13 @@ def start_crawl():
     
     # 保存当前用户ID供线程使用（Flask session在子线程中不可用）
     crawler_status['user_id'] = session.get('user_id', 1)
+    with crawler_status_lock:
+        crawler_status['logs'] = []
+        crawler_status['last_log'] = ''
+        crawler_status['message'] = '正在初始化浏览器...'
+        crawler_status['progress'] = 0
+        crawler_status['current'] = 0
+        crawler_status['total'] = 0
     
     # 在后台线程中运行爬虫
     import threading
@@ -1707,16 +2303,65 @@ def start_crawl():
         'jd': '京东'
     }
     platform_name = platform_names.get(platform, '淘宝')
+    if platform == 'jd':
+        product_url = f'https://item.jd.com/{item_id}.html'
+    elif platform == 'tmall':
+        product_url = f'https://detail.tmall.com/item.htm?id={item_id}'
+    else:
+        product_url = f'https://item.taobao.com/item.htm?id={item_id}'
     
     def run_crawler():
         global crawler_status
         from crawler.taobao import TaobaoCommentCrawler
+        import sys
+
+        class CrawlerLogTee:
+            def __init__(self, stream, on_line):
+                self.stream = stream
+                self.on_line = on_line
+                self.buffer = ''
+
+            def write(self, text):
+                if not text:
+                    return 0
+                try:
+                    self.stream.write(text)
+                    self.stream.flush()
+                except Exception:
+                    pass
+                self.buffer += text
+                while '\n' in self.buffer:
+                    line, self.buffer = self.buffer.split('\n', 1)
+                    line = line.rstrip('\r')
+                    if line.strip():
+                        self.on_line(line)
+                return len(text)
+
+            def flush(self):
+                if self.buffer.strip():
+                    self.on_line(self.buffer.rstrip('\r'))
+                    self.buffer = ''
+                try:
+                    self.stream.flush()
+                except Exception:
+                    pass
         
+        original_stdout = sys.stdout
+        original_stderr = sys.stderr
+        stdout_tee = CrawlerLogTee(original_stdout, append_crawler_log)
+        stderr_tee = CrawlerLogTee(original_stderr, append_crawler_log)
+        sys.stdout = stdout_tee
+        sys.stderr = stderr_tee
+
         crawler_status['running'] = True
         crawler_status['progress'] = 0
         crawler_status['message'] = '正在初始化浏览器...'
         crawler_status['total'] = 0
         crawler_status['current'] = 0
+        crawler_status['logs'] = []
+        crawler_status['last_log'] = ''
+
+        append_crawler_log('正在初始化浏览器...')
         
         crawler = None
         try:
@@ -1727,16 +2372,10 @@ def start_crawl():
                 crawler_status['message'] = f'正在访问{platform_name}商品页面...'
                 print(f"\n【爬虫启动】{platform_name}商品无需登录")
             else:
-                crawler_status['message'] = f'请在浏览器窗口中扫码登录{platform_name}（等待120秒）...'
+                crawler_status['message'] = f'正在访问{platform_name}商品页面，登录将在需要时自动处理...'
                 print("\n" + "=" * 60)
-                print(f"【爬虫启动】请关注浏览器窗口进行扫码登录{platform_name}")
+                print(f"【爬虫启动】正在访问{platform_name}商品页面，若需要登录会自动提示扫码")
                 print("=" * 60)
-                
-                if not crawler.login(wait_time=120):
-                    crawler_status['message'] = '登录超时，请重试'
-                    crawler_status['running'] = False
-                    print("\n【错误】登录超时")
-                    return
             
             # 爬取评论
             crawler_status['message'] = f'正在爬取{platform_name}商品 {item_id} 的评论...'
@@ -1749,9 +2388,17 @@ def start_crawl():
                 crawler_status['total'] = total
                 if message:
                     crawler_status['message'] = message
+                    append_crawler_log(message)
                 crawler_status['progress'] = 20 + int((current / max(total, 1)) * 60)
             
-            comments = crawler.crawl_comments(item_id, max_comments=max_comments, progress_callback=update_progress, platform=platform)
+            # 同时传入提取后的商品ID与用户原始输入，确保登录后优先回跳完整输入链接
+            comments = crawler.crawl_comments(
+                item_id,
+                max_comments=max_comments,
+                progress_callback=update_progress,
+                platform=platform,
+                original_input=url_or_id,
+            )
             
             print(f"\n【结果】共爬取到 {len(comments)} 条评论")
             
@@ -1759,6 +2406,7 @@ def start_crawl():
             if comments:
                 crawler_status['message'] = f'正在保存 {len(comments)} 条评论到数据库...'
                 crawler_status['progress'] = 80
+                append_crawler_log(crawler_status['message'])
                 
                 db = SessionLocal()
                 saved_count = 0
@@ -1787,10 +2435,12 @@ def start_crawl():
                 crawler_status['total'] = len(comments)
                 crawler_status['current'] = saved_count
                 crawler_status['message'] = f'成功从{platform_name}爬取并保存 {saved_count} 条评论'
+                append_crawler_log(crawler_status['message'])
                 print(f"【完成】成功保存 {saved_count} 条评论到数据库")
             else:
                 crawler_status['progress'] = 100
                 crawler_status['message'] = f'{platform_name}爬取完成，但未获取到评论数据（可能是页面结构变化、商品不存在或需要验证）'
+                append_crawler_log(crawler_status['message'])
                 print("【警告】未获取到评论数据")
                 
         except Exception as e:
@@ -1799,6 +2449,7 @@ def start_crawl():
             print(f"\n【错误】爬取出错: {error_msg}")
             traceback.print_exc()
             crawler_status['message'] = f'爬取出错: {error_msg}'
+            append_crawler_log(f'【错误】爬取出错: {error_msg}')
         finally:
             if crawler:
                 try:
@@ -1807,6 +2458,16 @@ def start_crawl():
                     pass
             crawler_status['running'] = False
             print("\n" + "=" * 60)
+            try:
+                stdout_tee.flush()
+            except Exception:
+                pass
+            try:
+                stderr_tee.flush()
+            except Exception:
+                pass
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
     
     thread = threading.Thread(target=run_crawler)
     thread.daemon = True
@@ -1823,7 +2484,7 @@ def start_crawl():
 
 
 @app.route('/api/admin/crawler/stop', methods=['POST'])
-@admin_required
+@login_required
 def stop_crawler():
     """停止爬虫"""
     global crawler_status
@@ -1838,11 +2499,28 @@ def stop_crawler():
     return jsonify({'code': 200, 'message': '已发送停止信号'})
 
 
+def initialize_old_topics():
+    """应用启动时初始化旧主题数据，避免历史结果残留。"""
+    db = SessionLocal()
+    try:
+        relation_count = db.query(ReviewTopic).delete()
+        topic_count = db.query(Topic).delete()
+        db.commit()
+        print(f"主题数据初始化完成：清理主题 {topic_count} 条，关联 {relation_count} 条")
+    except Exception as e:
+        db.rollback()
+        print(f"主题数据初始化失败: {e}")
+    finally:
+        db.close()
+
+
 # ============ 启动应用 ============
 
 if __name__ == '__main__':
     # 初始化数据库
     init_db()
+    # 初始化旧主题数据
+    initialize_old_topics()
     
     # 启动应用
     app.run(host='0.0.0.0', port=5000, debug=True)

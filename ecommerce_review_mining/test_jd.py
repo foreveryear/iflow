@@ -49,8 +49,8 @@ def test_jd_crawler():
             # 京东不需要登录
             print("\n京东商品，无需登录")
             
-            # 爬取评论（只爬1页用于测试）
-            comments = crawler.crawl_comments(item_id, max_pages=1, platform='jd')
+            # 爬取评论（按每页约20条估算，先抓取20条用于测试）
+            comments = crawler.crawl_comments(item_id, max_comments=20, platform='jd')
             
             print("\n" + "=" * 60)
             print(f"爬取完成！共获取 {len(comments)} 条评论")

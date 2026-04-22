@@ -16,6 +16,16 @@ logger = logging.getLogger(__name__)
 MODEL_DIR = os.path.join(os.path.dirname(__file__), '..', 'models')
 MODEL_PATH = os.path.join(MODEL_DIR, 'sentiment_model.pkl')
 VEC_PATH = os.path.join(MODEL_DIR, 'tfidf_vectorizer.pkl')
+DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.55
+DEFAULT_STRONG_NEGATIVE_PHRASES = [
+    '垃圾',
+    '无语',
+    '再也不会',
+    '不会再来',
+    '再也不',
+    '太差',
+    '退款',
+]
 
 
 class SentimentAnalyzer:
@@ -25,7 +35,40 @@ class SentimentAnalyzer:
         """初始化分析器，加载模型"""
         self.model = None
         self.vectorizer = None
+        self.low_confidence_threshold = self._load_low_confidence_threshold()
         self._load_model()
+
+    def _load_low_confidence_threshold(self):
+        """加载低置信度阈值，超出范围时自动裁剪到[0,1]。"""
+        raw_value = os.getenv('SENTIMENT_LOW_CONF_THRESHOLD', str(DEFAULT_LOW_CONFIDENCE_THRESHOLD))
+        try:
+            threshold = float(raw_value)
+        except (TypeError, ValueError):
+            logger.warning(
+                "低置信度阈值配置无效: %s，使用默认值 %.2f",
+                raw_value,
+                DEFAULT_LOW_CONFIDENCE_THRESHOLD
+            )
+            threshold = DEFAULT_LOW_CONFIDENCE_THRESHOLD
+
+        if threshold < 0:
+            return 0.0
+        if threshold > 1:
+            return 1.0
+        return threshold
+
+    def _strong_negative_override(self, text):
+        """对强负面表达进行硬规则覆盖。"""
+        if not text:
+            return None
+
+        normalized_text = re.sub(r'\s+', '', str(text))
+        for phrase in DEFAULT_STRONG_NEGATIVE_PHRASES:
+            if phrase in normalized_text:
+                logger.info("命中强负面短语 %s，直接判定为负面", phrase)
+                return 'negative', 0.95
+
+        return None
     
     def _load_model(self):
         """加载训练好的模型"""
@@ -77,6 +120,10 @@ class SentimentAnalyzer:
             text = text.strip()
             if len(text) == 0:
                 return 'neutral', 0.5
+
+            strong_negative_result = self._strong_negative_override(text)
+            if strong_negative_result:
+                return strong_negative_result
             
             if self.model and self.vectorizer:
                 try:
@@ -87,10 +134,27 @@ class SentimentAnalyzer:
                         return self._rule_based_predict(text)
                     
                     X = self.vectorizer.transform([processed_text])
+                    if getattr(X, 'nnz', 0) == 0:
+                        logger.info("文本未命中模型词表，使用规则分析")
+                        return self._rule_based_predict(text)
+
                     probs = self.model.predict_proba(X)[0]
+                    if len(probs) > 1 and max(probs) - min(probs) < 1e-6:
+                        logger.info("模型输出概率并列，使用规则分析")
+                        return self._rule_based_predict(text)
+
                     label_idx = probs.argmax()
                     label = self.model.classes_[label_idx]
-                    confidence = probs[label_idx]
+                    confidence = float(probs[label_idx])
+
+                    if confidence < self.low_confidence_threshold:
+                        logger.info(
+                            "模型置信度 %.3f 低于阈值 %.2f，使用规则分析",
+                            confidence,
+                            self.low_confidence_threshold
+                        )
+                        return self._rule_based_predict(text)
+
                     return label, float(confidence)
                 except Exception as e:
                     logger.error(f"模型预测失败: {str(e)}，回退到规则分析")
@@ -103,8 +167,8 @@ class SentimentAnalyzer:
             return 'neutral', 0.5
     
     def _rule_based_predict(self, text):
-        """基于词典规则的情感分析（备用方案）"""
-        # 定义简单的情感词典
+        """基于规则的情感分析（备用方案）"""
+        # 定义简单的情感词集合
         positive_words = [
             '好', '棒', '喜欢', '满意', '不错', '推荐', '值得', '很好', '非常好',
             '优秀', '出色', '完美', '赞', '好评', '质量好', '舒服', '舒适', '漂亮',

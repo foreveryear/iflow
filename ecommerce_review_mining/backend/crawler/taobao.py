@@ -36,6 +36,7 @@ class TaobaoCommentCrawler:
         self.logged_in = False
         self.comments = []
         self._saved_cookies = None  # 保存登录成功后的cookies
+        self._current_seller_id = None
         
     def init_driver(self, force_headless=None):
         """
@@ -52,8 +53,10 @@ class TaobaoCommentCrawler:
         
         # 反爬设置
         options.add_argument('--disable-blink-features=AutomationControlled')
-        options.add_experimental_option('excludeSwitches', ['enable-automation'])
+        options.add_experimental_option('excludeSwitches', ['enable-automation', 'enable-logging'])
         options.add_experimental_option('useAutomationExtension', False)
+        options.add_argument('--disable-logging')
+        options.add_argument('--log-level=3')
         options.add_argument('--disable-gpu')
         options.add_argument('--no-sandbox')
         options.add_argument('--disable-dev-shm-usage')
@@ -97,22 +100,38 @@ class TaobaoCommentCrawler:
             print("请确保已安装ChromeDriver并配置到PATH环境变量")
             return False
     
-    def login(self, wait_time=120):
+    def login(self, wait_time=120, target_url=None):
         """
         登录淘宝（需要手动扫码）
         
         Args:
             wait_time: 等待登录的最长时间（秒）
+            target_url: 登录成功后直接跳转的商品页面 URL
             
         Returns:
             bool: 登录是否成功
         """
+        def _jump_to_target_url():
+            if not target_url:
+                return
+
+            print(f"\n【提示】登录成功，正在跳转到商品页面: {target_url}")
+            try:
+                self.driver.set_page_load_timeout(15)
+                self.driver.get(target_url)
+                time.sleep(1)
+            except TimeoutException:
+                print("【警告】跳转商品页面超时，继续后续流程")
+            except Exception as e:
+                print(f"【警告】跳转商品页面失败: {e}")
+
         # 如果选择了后台模式，尝试先加载已保存的cookies
         if self.headless:
             # 尝试用无头模式加载已保存的cookies
             if self._load_cookies():
                 print("【提示】已加载保存的登录状态，无需重新登录")
                 self.logged_in = True
+                _jump_to_target_url()
                 return True
             
             # 没有保存的cookies，需要重新登录
@@ -140,9 +159,20 @@ class TaobaoCommentCrawler:
         try:
             # 检查当前是否已经在登录页面
             current_url = self.driver.current_url.lower()
-            already_on_login_page = 'login.taobao.com' in current_url or 'login' in current_url
-            
-            if not already_on_login_page:
+            already_on_login_page = self._is_login_page(current_url)
+            on_product_host = any(host in current_url for host in ['item.taobao.com', 'detail.tmall.com', 'item.jd.com'])
+
+            if target_url and not on_product_host:
+                print("=" * 50)
+                print("正在按目标商品链接重建登录上下文...")
+                print("=" * 50)
+                self.driver.get(target_url)
+                time.sleep(2)
+                current_url = self.driver.current_url.lower()
+                already_on_login_page = self._is_login_page(current_url)
+                on_product_host = any(host in current_url for host in ['item.taobao.com', 'detail.tmall.com', 'item.jd.com'])
+
+            if not target_url and not already_on_login_page:
                 print("=" * 50)
                 print("正在打开淘宝登录页面...")
                 print("=" * 50)
@@ -150,9 +180,13 @@ class TaobaoCommentCrawler:
                 # 打开淘宝登录页面
                 self.driver.get('https://login.taobao.com/')
                 time.sleep(2)  # 优化：从3秒减少到2秒
-            else:
+            elif already_on_login_page:
                 print("=" * 50)
                 print("检测到已在登录页面，等待登录...")
+                print("=" * 50)
+            elif target_url:
+                print("=" * 50)
+                print("检测到已在商品页面，等待登录跳转...")
                 print("=" * 50)
             
             print(f"\n【重要】请在 {wait_time} 秒内完成以下操作：")
@@ -197,6 +231,8 @@ class TaobaoCommentCrawler:
                             if self.headless:
                                 print("\n【提示】正在切换到后台模式...")
                                 self._switch_to_headless()
+
+                            _jump_to_target_url()
                             
                             return True
                     
@@ -215,6 +251,8 @@ class TaobaoCommentCrawler:
                             if self.headless:
                                 print("\n【提示】正在切换到后台模式...")
                                 self._switch_to_headless()
+
+                            _jump_to_target_url()
                             
                             return True
                             
@@ -237,6 +275,14 @@ class TaobaoCommentCrawler:
     def _verify_logged_in(self):
         """验证是否已登录（不跳转页面）"""
         try:
+            current_url = self._get_current_url_safe().lower()
+            if self._is_login_page(current_url):
+                return False
+
+            if 'login_jump' in current_url and 'login.taobao.com' not in current_url and 'login.tmall.com' not in current_url:
+                print("检测到登录回跳页")
+                return True
+
             # 检查登录后的用户名元素
             user_selectors = [
                 '.site-nav-user a',
@@ -312,7 +358,10 @@ class TaobaoCommentCrawler:
                 return False
             
             # 先访问淘宝首页建立域名
-            self.driver.get('https://www.taobao.com/')
+            try:
+                self.driver.get('https://www.taobao.com/')
+            except TimeoutException:
+                print("【提示】打开淘宝首页超时，继续加载cookies")
             time.sleep(2)
             
             # 添加cookies
@@ -327,7 +376,10 @@ class TaobaoCommentCrawler:
                     continue
             
             # 刷新页面验证登录状态
-            self.driver.get('https://www.taobao.com/')
+            try:
+                self.driver.get('https://www.taobao.com/')
+            except TimeoutException:
+                print("【提示】刷新淘宝首页超时，继续验证登录状态")
             time.sleep(3)
             
             if self._verify_logged_in():
@@ -364,7 +416,10 @@ class TaobaoCommentCrawler:
                 return False
             
             # 先访问淘宝首页
-            self.driver.get('https://www.taobao.com/')
+            try:
+                self.driver.get('https://www.taobao.com/')
+            except TimeoutException:
+                print("【提示】打开淘宝首页超时，继续切换无头模式")
             time.sleep(2)
             
             # 恢复cookies
@@ -395,8 +450,50 @@ class TaobaoCommentCrawler:
     def _check_login_cookies(self):
         """检查cookies中是否有登录凭证（已废弃，保留兼容）"""
         return self._verify_logged_in()
+
+    def _is_login_page(self, current_url=None, page_source=None):
+        """判断当前页面是否为淘宝/天猫登录或跳转页。"""
+        try:
+            if current_url is None and self.driver:
+                current_url = self.driver.current_url
+            current_url = (current_url or '').lower()
+
+            login_url_keywords = [
+                'login.taobao.com',
+                'login.tmall.com',
+                'havanaone/login',
+                '/login/login.htm',
+            ]
+            if any(keyword in current_url for keyword in login_url_keywords):
+                return True
+
+            if page_source is None and self.driver:
+                page_source = self.driver.page_source or ''
+            page_source = page_source or ''
+
+            login_source_keywords = [
+                '请先登录',
+                '登录后查看',
+                '登录查看',
+                '扫码登录',
+                '二维码登录',
+                '立即登录',
+                '账号登录',
+            ]
+            return any(keyword in page_source for keyword in login_source_keywords)
+        except Exception:
+            return False
+
+    def _get_current_url_safe(self):
+        """安全读取当前页面 URL，页面跳转中失败时返回空字符串。"""
+        try:
+            if self.driver:
+                return self.driver.current_url or ''
+        except Exception:
+            return ''
+        return ''
     
-    def crawl_comments(self, item_id, max_comments=100, progress_callback=None, platform=None):
+    def crawl_comments(self, item_id, max_comments=100, progress_callback=None, platform=None, original_input=None):
         """
         爬取商品评论
         
@@ -405,6 +502,7 @@ class TaobaoCommentCrawler:
             max_comments: 最大爬取评论数量（默认100条）
             progress_callback: 进度回调函数，参数为(current, total, message)
             platform: 平台 ('taobao', 'tmall', 'jd')，如果为None则自动检测
+            original_input: 前端输入的原始商品链接/ID（用于登录回跳时保留完整链接）
             
         Returns:
             list: 评论列表
@@ -414,29 +512,57 @@ class TaobaoCommentCrawler:
                 return []
         
         self.comments = []
+        seen_contents = set()
+
+        def build_comment_signature(comment):
+            review_time = comment.get('review_time')
+            if hasattr(review_time, 'isoformat'):
+                review_time_key = review_time.isoformat()
+            elif review_time:
+                review_time_key = str(review_time)
+            else:
+                review_time_key = ''
+
+            return (
+                (comment.get('content') or '').strip(),
+                review_time_key,
+                str(comment.get('rating') or ''),
+                (comment.get('user_name') or '').strip(),
+            )
         
         try:
-            original_input = item_id  # 保存原始输入
-            
-            # 如果item_id看起来像URL，先提取ID和平台
-            if 'http' in item_id or '.' in item_id:
-                extracted_id, detected_platform = extract_item_id(item_id)
+            raw_input = original_input if isinstance(original_input, str) else str(item_id)
+            raw_input = raw_input.strip()
+            login_target_url = None
+            url = None
+
+            # 优先以用户原始输入作为登录回跳目标，避免链接参数丢失
+            if 'http' in raw_input or '.' in raw_input:
+                login_target_url = raw_input if raw_input.startswith('http') else 'https://' + raw_input
+                extracted_id, detected_platform = extract_item_id(raw_input)
                 if extracted_id:
-                    # 如果是短链接，直接使用原始URL
-                    if 'm.tb.cn' in item_id:
-                        url = item_id
-                        if not url.startswith('http'):
-                            url = 'https://' + url
-                        platform_name = '淘宝'
-                        item_id = extracted_id
+                    item_id = extracted_id
+                    if platform is None:
+                        platform = detected_platform
+
+                    # 用户输入的是短链接时，直接访问短链接以保留重定向链路
+                    if 'm.tb.cn' in raw_input:
+                        url = login_target_url
                         print(f"【短链接】检测到淘宝短链接，将直接访问: {url}")
                     else:
-                        item_id = extracted_id
-                        if platform is None:
-                            platform = detected_platform
-            
-            # 根据平台构建URL（如果不是短链接）
-            if 'url' not in locals():
+                        # 非短链接也优先访问用户完整输入，确保登录回跳上下文与用户输入一致
+                        url = login_target_url
+                        print(f"【完整链接】优先使用用户输入链接: {url}")
+
+            platform_names = {
+                'jd': '京东',
+                'tmall': '天猫',
+                'taobao': '淘宝',
+            }
+            platform_name = platform_names.get(platform, '淘宝')
+
+            # 未提供完整URL时，根据平台和商品ID构建访问地址
+            if not url:
                 if platform == 'jd':
                     url = f'https://item.jd.com/{item_id}.html'
                     platform_name = '京东'
@@ -548,7 +674,7 @@ class TaobaoCommentCrawler:
                 return []
             
             # 检查是否需要登录（仅淘宝/天猫需要）
-            current_url_lower = self.driver.current_url.lower()
+            current_url_lower = self._get_current_url_safe().lower()
             needs_taobao_login = (
                 ('login' in current_url_lower and 
                  ('taobao' in current_url_lower or 'tmall' in current_url_lower)) or
@@ -561,22 +687,34 @@ class TaobaoCommentCrawler:
                 print("【提示】京东商品，无需淘宝登录")
             elif needs_taobao_login or ('login' in current_url_lower and platform in ['taobao', 'tmall', None]):
                 print("需要登录才能查看评论")
-                # 保存当前商品URL，登录后需要返回
-                saved_url = url
+                # 优先使用用户输入的完整商品链接，登录后直接跳转
+                saved_url = login_target_url or url
                 print(f"【提示】当前商品页面: {saved_url}")
-                print("【提示】即将进行登录，登录成功后会自动返回商品页面...")
+                print("【提示】即将进行登录，登录成功后将直接跳转商品页面...")
+
+                # 登录页或跳转页先直连评价接口，避免页面结构变化导致抓取失败
+                print("【提示】先尝试直连评价接口，绕过登录跳转页...")
+                direct_comments = self._extract_comments_from_rate_api(f'商品{item_id}', item_id, referer=saved_url, max_comments=max_comments)
+                if direct_comments:
+                    print(f"【提示】直连接口成功获取 {len(direct_comments)} 条评论")
+                    return direct_comments
                 
-                if not self.login():
+                if not self.login(target_url=saved_url):
+                    print("【提示】登录失败，重新尝试直连评价接口...")
+                    direct_comments = self._extract_comments_from_rate_api(f'商品{item_id}', item_id, referer=saved_url, max_comments=max_comments)
+                    if direct_comments:
+                        print(f"【提示】登录失败后仍通过直连接口获取 {len(direct_comments)} 条评论")
+                        return direct_comments
                     return []
                 
-                # 登录成功后，重新导航到商品页面
-                print(f"\n【提示】登录成功，正在返回商品页面: {saved_url}")
-                self.driver.get(saved_url)
-                time.sleep(random.uniform(0.3, 0.5))  # 优化：减少到0.3-0.5秒
-                
                 # 再次检查是否仍需登录
-                if 'login' in self.driver.current_url.lower():
-                    print("登录后仍跳转到登录页，可能登录失败")
+                current_after_login = self._get_current_url_safe()
+                if self._is_login_page(current_after_login):
+                    print("登录后仍停留在登录页，改为直连评价接口抓取...")
+                    direct_comments = self._extract_comments_from_rate_api(f'商品{item_id}', item_id, referer=saved_url, max_comments=max_comments)
+                    if direct_comments:
+                        print(f"【提示】登录后通过直连接口获取 {len(direct_comments)} 条评论")
+                        return direct_comments
                     return []
             
             # 再次检查是否是错误页面
@@ -592,95 +730,108 @@ class TaobaoCommentCrawler:
             print(f"商品名称: {product_name}")
             if progress_callback:
                 progress_callback(0, max_comments, f'商品: {product_name[:30]}...')
+
+            self._current_seller_id = None
+            for _ in range(3):
+                seller_id = self._extract_tmall_seller_id()
+                if seller_id:
+                    self._current_seller_id = seller_id
+                    print(f"  [商品信息] 提取到卖家ID: {seller_id}")
+                    break
+                time.sleep(0.1)
             
             # 点击"用户评价"标签
             print("  正在点击'用户评价'标签...")
             if not self._click_comment_tab():
                 print("  警告: 未能点击用户评价标签，将继续尝试提取评论...")
             
-            # 减少等待时间
-            print("  等待评论区域加载...")
-            time.sleep(0.3)  # 减少到0.3秒
-            
             # 尝试点击"查看全部评价"按钮，跳转到完整评论页面
             print("  正在点击'查看全部评价'按钮...")
             if self._click_show_all_comments():
                 print("  ✓ 已跳转到完整评论页面")
-                time.sleep(0.3)  # 减少到0.3秒
             else:
                 print("  继续在当前页面提取评论")
             
-            # 快速检查评论是否已加载
-            print("  检查评论是否已加载...")
-            comments_loaded = False
-            for wait_count in range(2):  # 减少到2次
-                try:
-                    # 检查是否有评论内容
-                    has_comments = self.driver.execute_script("""
-                        var selectors = [
-                            '.Comment--H5QmJwe9',
-                            '[class*="Comment--"]',
-                            '[class*="rate-item"]',
-                            '.comment-item'
-                        ];
-                        for (var i = 0; i < selectors.length; i++) {
-                            var els = document.querySelectorAll(selectors[i]);
-                            if (els.length > 0) {
-                                for (var j = 0; j < els.length; j++) {
-                                    if (els[j].textContent && els[j].textContent.length > 10) return true;
-                                }
-                            }
-                        }
-                        return false;
-                    """)
-                    
-                    if has_comments:
-                        print("  ✓ 评论区域已加载")
-                        comments_loaded = True
-                        break
-                    
-                    # 快速检查间隔
-                    print(f"  等待评论加载... ({wait_count + 1}/2)")
-                    time.sleep(0.2)
-                    
-                except Exception as wait_err:
-                    break
-            
-            if not comments_loaded:
-                print("  警告: 评论可能未完全加载，将尝试继续提取...")
-            
-            # 爬取评论 - 按数量爬取
-            page = 1
+            # 先确保评论节点尽可能加载到目标数量，再开始提取评论数据
+            print("  检查当前已加载评论数量...")
+            loaded_count = self._count_loaded_comment_nodes()
+            print(f"  当前已加载评论节点: {loaded_count} 条")
+            if progress_callback:
+                progress_callback(
+                    min(loaded_count, max_comments),
+                    max_comments,
+                    f'已加载评论节点 {loaded_count} 条，准备继续加载...'
+                )
+
+            loaded_count = self._ensure_loaded_comment_nodes(
+                target_count=max_comments,
+                max_rounds=8,
+                progress_callback=progress_callback,
+            )
+            print(f"  预加载结束，评论节点数: {loaded_count} 条")
+
+            print("  开始提取评论数据...")
+            extract_round = 1
+            no_new_extract_rounds = 0
+
             while len(self.comments) < max_comments:
-                print(f"正在爬取第 {page} 页评论... (当前已获取 {len(self.comments)}/{max_comments} 条)")
+                print(f"正在执行第 {extract_round} 轮评论提取... (当前已获取 {len(self.comments)}/{max_comments} 条)")
                 if progress_callback:
-                    progress_callback(len(self.comments), max_comments, f'正在爬取第 {page} 页...')
-                
-                # 获取当前页评论
+                    progress_callback(
+                        len(self.comments),
+                        max_comments,
+                        f'正在提取评论，第 {extract_round} 轮...'
+                    )
+
                 comments = self._extract_comments(product_name, item_id)
-                
-                # 如果没有获取到新评论，说明已经没有更多评论了
+
                 if len(comments) == 0:
-                    print("  当前页没有评论，停止爬取")
-                    break
-                
-                self.comments.extend(comments)
-                print(f"第 {page} 页获取到 {len(comments)} 条评论，累计 {len(self.comments)} 条")
-                
-                if progress_callback:
-                    progress_callback(len(self.comments), max_comments, f'第 {page} 页获取 {len(comments)} 条')
-                
-                # 如果已经达到目标数量，停止爬取
+                    print("  当前轮未提取到评论")
+                    no_new_extract_rounds += 1
+                else:
+                    new_comments = []
+                    for comment in comments:
+                        signature = build_comment_signature(comment)
+                        content = signature[0]
+                        if not content or signature in seen_contents:
+                            continue
+                        seen_contents.add(signature)
+                        new_comments.append(comment)
+
+                    if len(new_comments) == 0:
+                        print("  当前轮没有新的评论")
+                        no_new_extract_rounds += 1
+                    else:
+                        self.comments.extend(new_comments)
+                        no_new_extract_rounds = 0
+                        print(f"第 {extract_round} 轮新增 {len(new_comments)} 条评论，累计 {len(self.comments)} 条")
+                        if progress_callback:
+                            progress_callback(
+                                len(self.comments),
+                                max_comments,
+                                f'第 {extract_round} 轮新增 {len(new_comments)} 条'
+                            )
+
                 if len(self.comments) >= max_comments:
                     print(f"已达到目标数量 {max_comments} 条，停止爬取")
                     break
-                
-                # 翻页
-                if not self._next_page():
-                    print("无法翻到下一页，停止爬取")
+
+                if no_new_extract_rounds >= 2:
+                    print("连续两轮没有新增评论，停止爬取")
                     break
-                time.sleep(random.uniform(0.3, 0.5))  # 减少到0.3-0.5秒
-                page += 1
+
+                before_reload = self._count_loaded_comment_nodes()
+                after_reload = self._ensure_loaded_comment_nodes(
+                    target_count=max_comments,
+                    max_rounds=4,
+                    progress_callback=progress_callback,
+                )
+                if after_reload <= before_reload and no_new_extract_rounds >= 1:
+                    print("滚动后评论节点无增长，停止爬取")
+                    break
+
+                time.sleep(0.3)
+                extract_round += 1
             
             # 如果评论数量超过目标，截取到目标数量
             if len(self.comments) > max_comments:
@@ -812,6 +963,10 @@ class TaobaoCommentCrawler:
             current_url = self.driver.current_url.lower()
             page_source = self.driver.page_source
             page_title = self.driver.title
+
+            # 登录页不是错误页，后续会交给登录逻辑处理
+            if 'login.taobao.com' in current_url or ('login' in current_url and ('taobao.com' in current_url or 'tmall.com' in current_url)):
+                return False
             
             # 检查URL是否包含错误标识
             if 'error' in current_url or 'noitem' in current_url:
@@ -1029,16 +1184,13 @@ class TaobaoCommentCrawler:
                                 if '评价' in text or 'comment' in selector:
                                     print(f"  找到京东评价标签: {text}")
                                     self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-                                    time.sleep(0.1)  # 最小等待
                                     try:
                                         element.click()
                                         print("  点击京东评价标签成功")
-                                        time.sleep(0.1)  # 最小等待
                                         return True
                                     except:
                                         self.driver.execute_script("arguments[0].click();", element)
                                         print("  JavaScript点击京东评价标签成功")
-                                        time.sleep(0.1)  # 最小等待
                                         return True
                     except Exception as e:
                         continue
@@ -1046,20 +1198,17 @@ class TaobaoCommentCrawler:
                 # 京东如果没有找到标签，直接滚动到评论区域
                 print("  未找到京东评价标签，尝试滚动到评论区域...")
                 self.driver.execute_script("window.scrollTo(0, 800);")
-                time.sleep(0.1)  # 最小等待
                 return True
             
             # ========== 淘宝/天猫 2025新版标签选择器 ==========
-            # 快速等待页面稳定
-            print("  等待页面稳定...")
-            time.sleep(0.05)  # 最小等待50ms
+            # 直接开始查找标签区域
+            print("  开始查找标签区域...")
             
             # 快速滚动查找标签区域
             print("  滚动查找标签区域...")
             tab_found = False
             for scroll_pos in [600, 1000]:  # 减少到2个位置
                 self.driver.execute_script(f"window.scrollTo(0, {scroll_pos});")
-                time.sleep(0.05)  # 最小等待50ms
                 
                 # 检查是否找到标签
                 tab_elements = self.driver.find_elements(By.CSS_SELECTOR, '.tabTitleItem--z4AoobEz, [class*="tabTitleItem"]')
@@ -1100,20 +1249,17 @@ class TaobaoCommentCrawler:
                             
                             # 滚动到元素可见
                             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-                            time.sleep(0.2)  # 减少到0.2秒
                             
                             # 尝试点击
                             try:
                                 element.click()
                                 print("  ✓ 点击评价标签成功")
-                                time.sleep(0.3)  # 减少到0.3秒
                                 return True
                             except Exception as click_err:
                                 print(f"  普通点击失败，尝试JavaScript点击: {click_err}")
                                 try:
                                     self.driver.execute_script("arguments[0].click();", element)
                                     print("  ✓ JavaScript点击评价标签成功")
-                                    time.sleep(0.3)  # 减少到0.3秒
                                     return True
                                 except Exception as js_err:
                                     print(f"  JavaScript点击也失败: {js_err}")
@@ -1165,7 +1311,6 @@ class TaobaoCommentCrawler:
                 """)
                 if result:
                     print(f"  ✓ JavaScript点击成功: {result}")
-                    time.sleep(0.3)  # 减少到0.3秒
                     return True
             except Exception as e:
                 print(f"  JavaScript点击失败: {e}")
@@ -1177,14 +1322,11 @@ class TaobaoCommentCrawler:
                 tab_list = self.driver.find_element(By.CSS_SELECTOR, ".tabTitleList--H7QVgtLH, [class*='tabTitleList']")
                 if tab_list:
                     tab_list.click()
-                    time.sleep(1)
                     # 发送Tab键
                     from selenium.webdriver.common.keys import Keys
                     tab_list.send_keys(Keys.TAB)
-                    time.sleep(1)
                     tab_list.send_keys(Keys.ENTER)
                     print("  ✓ 通过Tab键切换标签")
-                    time.sleep(2)
                     return True
             except Exception as e:
                 print(f"  Tab键切换失败: {e}")
@@ -1196,9 +1338,7 @@ class TaobaoCommentCrawler:
                 comment_url = current_url.split('#')[0] + '#detail'
                 try:
                     self.driver.get(comment_url)
-                    time.sleep(2)
                     self.driver.execute_script("window.scrollTo(0, 600);")  # 滚动到评价区域大致位置
-                    time.sleep(1)
                     return True
                 except:
                     pass
@@ -1226,9 +1366,8 @@ class TaobaoCommentCrawler:
             is_jd = 'jd.com' in current_url
             is_taobao = 'taobao.com' in current_url or 'tmall.com' in current_url
             
-            # 首先确保我们在用户评价标签页
-            print("  等待评论区域加载...")
-            time.sleep(0.3)  # 减少到0.3秒
+            # 直接查找按钮，不再固定等待评论区域加载
+            print("  开始查找按钮...")
             
             # 快速滚动查找"查看全部评价"按钮
             print("  滚动查找按钮...")
@@ -1237,7 +1376,6 @@ class TaobaoCommentCrawler:
             # 快速滚动到评论区域（减少位置和等待时间）
             for scroll_pos in [1000, 1600]:  # 2个位置
                 self.driver.execute_script(f"window.scrollTo(0, {scroll_pos});")
-                time.sleep(0.1)  # 减少到0.1秒
                 
                 # 检查是否找到按钮
                 page_source = self.driver.page_source
@@ -1252,14 +1390,16 @@ class TaobaoCommentCrawler:
             # 快速滚动到底部
             print("  继续滚动到页面底部...")
             for _ in range(2):
-                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.8);")
-                time.sleep(0.1)  # 减少到0.1秒
+                self.driver.execute_script("""
+                    var height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                    window.scrollTo(0, height);
+                    window.dispatchEvent(new Event('scroll'));
+                """)
             
             # 京东平台特殊处理：直接滚动到评价区域并返回成功
             if is_jd:
                 print("  【京东】滚动到评价区域...")
                 self.driver.execute_script("window.scrollTo(0, 800);")
-                time.sleep(0.1)  # 最小等待
                 # 京东通常在商品页面就可以直接提取评论，不需要跳转
                 return True
             
@@ -1301,7 +1441,6 @@ class TaobaoCommentCrawler:
                                 
                                 # 滚动到按钮位置
                                 self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-                                time.sleep(0.2)  # 优化：减少到0.2秒
                                 
                                 # 点击按钮 - 直接使用JavaScript点击，避免element.click()阻塞等待页面加载
                                 try:
@@ -1316,7 +1455,7 @@ class TaobaoCommentCrawler:
                                     
                                     # 动态检测页面跳转，最多等待0.5秒（最小等待）
                                     print("  等待页面跳转...")
-                                    max_wait = 0.5  # 优化：减少最大等待时间到0.5秒
+                                    max_wait = 0.2
                                     wait_start = time.time()
                                     navigation_success = False
                                     last_log_time = time.time()
@@ -1336,7 +1475,6 @@ class TaobaoCommentCrawler:
                                             # 检测是否已跳转到评价页面（支持淘宝、天猫、京东）
                                             if 'rate.taobao.com' in current_url or 'rate.tmall.com' in current_url:
                                                 print(f"  ✓ 已跳转到评价页面: {current_url}")
-                                                time.sleep(0.05)  # 优化：减少到0.05秒
                                                 navigation_success = True
                                                 break
                                             
@@ -1346,7 +1484,6 @@ class TaobaoCommentCrawler:
                                                 # 检查新页面是否是评价相关页面
                                                 if 'rate' in current_url or 'comment' in current_url:
                                                     print(f"  ✓ 已跳转到评价相关页面")
-                                                    time.sleep(0.05)  # 优化：减少到0.05秒
                                                     navigation_success = True
                                                     break
                                                 
@@ -1377,7 +1514,7 @@ class TaobaoCommentCrawler:
                                         except:
                                             pass
                                         
-                                        time.sleep(0.02)  # 优化：更快的检测间隔（20ms）
+                                        time.sleep(0.01)
                                     
                                     if navigation_success:
                                         return True
@@ -1468,7 +1605,7 @@ class TaobaoCommentCrawler:
                     
                     # 动态检测页面跳转，最多等待2秒（优化后）
                     print("  等待页面跳转...")
-                    max_wait = 2  # 优化：减少等待时间到2秒
+                    max_wait = 0.5
                     wait_start = time.time()
                     navigation_success = False
                     original_url = self.driver.current_url
@@ -1478,18 +1615,16 @@ class TaobaoCommentCrawler:
                             current_url = self.driver.current_url
                             if 'rate.taobao.com' in current_url or 'rate.tmall.com' in current_url:
                                 print(f"  ✓ 已跳转到评价页面: {current_url}")
-                                time.sleep(0.1)  # 减少到0.1秒
                                 navigation_success = True
                                 break
                             # 检测URL是否发生变化
                             if current_url != original_url and ('rate' in current_url or 'comment' in current_url):
                                 print(f"  ✓ 已跳转到评价相关页面: {current_url}")
-                                time.sleep(0.1)  # 减少到0.1秒
                                 navigation_success = True
                                 break
                         except:
                             pass
-                        time.sleep(0.02)  # 添加短暂休眠避免CPU占用过高
+                        time.sleep(0.01)
                     
                     if navigation_success:
                         return True
@@ -1535,7 +1670,6 @@ class TaobaoCommentCrawler:
                 print("  [京东] 在商品页面直接提取评论，无需跳转")
                 # 滚动到评价区域
                 self.driver.execute_script("window.scrollTo(0, 800);")
-                time.sleep(0.5)  # 减少到0.5秒
                 return True
             
             # 提取商品ID
@@ -1547,14 +1681,25 @@ class TaobaoCommentCrawler:
             
             if item_id_match:
                 item_id = item_id_match.group(1)
+
+                seller_id = getattr(self, '_current_seller_id', None) or (self._extract_tmall_seller_id() if is_tmall else None)
                 
                 # 构造评价页面URL - 使用多种可能的URL格式
                 rate_urls = []
                 if is_tmall:
-                    rate_urls = [
-                        f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId=0&order=3',
-                        f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}',
-                    ]
+                    if seller_id:
+                        print(f"  [备用方案] 提取到卖家ID: {seller_id}")
+                        rate_urls = [
+                            f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId={seller_id}&order=3&currentPage=1',
+                            f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId={seller_id}&order=3',
+                        ]
+                    else:
+                        print("  [备用方案] 未能提取卖家ID，使用简化评价页地址")
+                        rate_urls = [
+                            f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&order=3&currentPage=1',
+                            f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&order=3',
+                            f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}',
+                        ]
                 elif is_taobao:
                     rate_urls = [
                         f'https://rate.taobao.com/detailCommon.htm?auctionNumId={item_id}',
@@ -1571,15 +1716,23 @@ class TaobaoCommentCrawler:
                         
                         # 在新标签页打开评价页面（避免当前页面卡住）
                         self.driver.execute_script(f"window.open('{rate_url}', '_blank');")
-                        time.sleep(0.5)  # 减少到0.5秒
                         
                         # 切换到新标签页
                         self.driver.switch_to.window(self.driver.window_handles[-1])
-                        time.sleep(0.3)  # 减少到0.3秒
                         
                         # 检查是否成功加载
                         new_url = self.driver.current_url
-                        if 'rate' in new_url:
+                        new_url_lower = new_url.lower()
+                        page_title_lower = (self.driver.title or '').lower()
+                        is_rate_page = 'rate.tmall.com' in new_url_lower or 'rate.taobao.com' in new_url_lower
+                        is_blocked_page = (
+                            'punish' in new_url_lower or
+                            'captcha' in new_url_lower or
+                            '验证码拦截' in page_title_lower or
+                            self._check_for_blocking_dialog()
+                        )
+
+                        if is_rate_page and not is_blocked_page:
                             print(f"  ✓ 已成功跳转到评价页面: {new_url}")
                             # 关闭原来的标签页
                             if len(self.driver.window_handles) > 1:
@@ -1588,6 +1741,7 @@ class TaobaoCommentCrawler:
                                 self.driver.switch_to.window(self.driver.window_handles[-1])
                             return True
                         else:
+                            print(f"  评价页跳转后仍被拦截或未命中评论页: {new_url}")
                             # 关闭失败的标签页
                             self.driver.close()
                             self.driver.switch_to.window(self.driver.window_handles[0])
@@ -1611,6 +1765,87 @@ class TaobaoCommentCrawler:
         
         print("  备用方案也失败，继续在当前页面提取")
         return False
+
+    def _extract_tmall_seller_id(self):
+        """从当前商品页提取天猫/淘宝卖家ID"""
+        try:
+            if not self.driver:
+                return None
+
+            try:
+                seller_links = self.driver.find_elements(By.CSS_SELECTOR, 'a[href*="sellerId="], area[href*="sellerId="]')
+                for link in seller_links:
+                    try:
+                        href = link.get_attribute('href') or ''
+                    except Exception:
+                        continue
+
+                    url_match = re.search(r'[?&]sellerId=(\d+)', href)
+                    if url_match and url_match.group(1) != '0':
+                        return url_match.group(1)
+            except Exception:
+                pass
+
+            try:
+                from collections import Counter
+
+                image_candidates = []
+                image_elements = self.driver.find_elements(By.CSS_SELECTOR, 'img[src*="imgextra"], img[data-src*="imgextra"], source[srcset*="imgextra"]')
+                for image in image_elements:
+                    for attribute_name in ['src', 'data-src', 'srcset']:
+                        try:
+                            attribute_value = image.get_attribute(attribute_name) or ''
+                        except Exception:
+                            continue
+
+                        for match in re.findall(r'imgextra/i\d/(\d{8,})/', attribute_value):
+                            if match and match != '0':
+                                image_candidates.append(match)
+
+                if image_candidates:
+                    return Counter(image_candidates).most_common(1)[0][0]
+            except Exception:
+                pass
+
+            current_url = self.driver.current_url or ''
+            url_match = re.search(r'[?&]sellerId=(\d+)', current_url)
+            if url_match and url_match.group(1) != '0':
+                return url_match.group(1)
+
+            try:
+                js_contexts = [
+                    'return window.__ICE_APP_CONTEXT__ ? JSON.stringify(window.__ICE_APP_CONTEXT__) : ""',
+                    'return window.__INITIAL_STATE__ ? JSON.stringify(window.__INITIAL_STATE__) : ""',
+                    'return window.__NEXT_DATA__ ? JSON.stringify(window.__NEXT_DATA__) : ""',
+                ]
+                for script in js_contexts:
+                    context_text = self.driver.execute_script(script)
+                    if not context_text:
+                        continue
+
+                    context_match = re.search(r'"sellerId"\s*:\s*"?(\d+)"?', context_text)
+                    if context_match and context_match.group(1) != '0':
+                        return context_match.group(1)
+            except Exception:
+                pass
+
+            page_source = self.driver.page_source or ''
+            patterns = [
+                r'"seller"\s*:\s*\{.*?"sellerId"\s*:\s*"?(\d+)"?',
+                r'"sellerId"\s*:\s*"?(\d+)"?',
+                r'sellerId=(\d+)',
+            ]
+
+            for pattern in patterns:
+                match = re.search(pattern, page_source, re.S)
+                if match:
+                    seller_id = match.group(1)
+                    if seller_id and seller_id != '0':
+                        return seller_id
+        except Exception:
+            pass
+
+        return None
     
     def _check_jd_comment_section(self):
         """检查京东页面是否有评价区域"""
@@ -1623,6 +1858,216 @@ class TaobaoCommentCrawler:
             return has_comment_section
         except:
             return False
+
+    def _find_comment_scroll_targets(self):
+        """查找当前页面可滚动的评论容器"""
+        if not self.driver:
+            return []
+
+        selectors = [
+            '.comments--ChxC7GEN',
+            '.Comments--eCO6Uz4o',
+            '[class*="comments--"]',
+            '[class*="Comments--"]',
+            '.comment-wrap',
+            '.comment-list',
+            '.J-comment-wrap',
+            '.J-comment-list',
+            '#comment',
+            '[data-anchor="comment"]',
+        ]
+
+        targets = []
+        seen = set()
+
+        for selector in selectors:
+            try:
+                elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+            except Exception:
+                continue
+
+            for element in elements:
+                try:
+                    if not element.is_displayed():
+                        continue
+
+                    is_scrollable = self.driver.execute_script("""
+                        var el = arguments[0];
+                        if (!el) return false;
+                        var style = window.getComputedStyle(el);
+                        return el.scrollHeight > el.clientHeight + 20 &&
+                               (style.overflowY === 'auto' || style.overflowY === 'scroll' ||
+                                style.overflow === 'auto' || style.overflow === 'scroll');
+                    """, element)
+                    if not is_scrollable:
+                        continue
+
+                    signature = self.driver.execute_script("""
+                        var el = arguments[0];
+                        return (el.className || '') + '|' + (el.id || '');
+                    """, element)
+                    if signature in seen:
+                        continue
+
+                    seen.add(signature)
+                    targets.append(element)
+                except Exception:
+                    continue
+
+        return targets
+
+    def _scroll_comment_targets(self, targets):
+        """滚动评论容器到底部，必要时回退到窗口滚动"""
+        scrolled = False
+
+        for target in (targets or [])[:2]:
+            try:
+                self.driver.execute_script("""
+                    var el = arguments[0];
+                    if (!el) return;
+                    var maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+                    if (maxTop <= 0) return;
+                    if (el.scrollTop < maxTop) {
+                        el.scrollTop = maxTop;
+                    }
+                    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+                """, target)
+                scrolled = True
+            except Exception:
+                continue
+
+        if not scrolled:
+            try:
+                self.driver.execute_script("""
+                    var height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                    window.scrollTo(0, height);
+                    window.dispatchEvent(new Event('scroll'));
+                """)
+                scrolled = True
+            except Exception:
+                pass
+
+        return scrolled
+
+    def _count_loaded_comment_nodes(self):
+        """统计当前页面已加载的评论节点数量"""
+        selectors = [
+            '.Comment--H5QmJwe9',
+            '[class*="Comment--"]',
+            '.rate-item',
+            '.rate-list-item',
+            '.tm-rate-item',
+            '.comment-item',
+            '.comments-item',
+            '[class*="comment-item"]',
+            '.comment-wrap .item',
+            '.comment-list .item',
+            '.J-comment-item',
+        ]
+
+        for selector in selectors:
+            try:
+                elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                if elements:
+                    return len(elements)
+            except Exception:
+                continue
+
+        return 0
+
+    def _ensure_loaded_comment_nodes(self, target_count, max_rounds=20, progress_callback=None):
+        """
+        滚动加载评论节点直到达到目标数量或连续无增长。
+        每轮等待不超过 2.4 秒，保证步骤间隔不超过 3 秒。
+        """
+        try:
+            target_count = max(0, int(target_count or 0))
+        except Exception:
+            target_count = 0
+
+        current_count = self._count_loaded_comment_nodes()
+        if target_count <= 0 or current_count >= target_count:
+            return current_count
+
+        scroll_targets = self._find_comment_scroll_targets()
+        stagnant_rounds = 0
+        retried_comment_entry = False
+
+        for round_index in range(1, max_rounds + 1):
+            if current_count >= target_count:
+                break
+
+            if self._check_for_blocking_dialog():
+                print("  【警告】检测到登录框或验证码，停止滚动加载")
+                break
+
+            if not self._scroll_comment_targets(scroll_targets):
+                print("  未找到可滚动区域，停止滚动加载")
+                break
+
+            wait_start = time.time()
+            best_count = current_count
+            while time.time() - wait_start < 2.4:
+                time.sleep(0.3)
+                observed_count = self._count_loaded_comment_nodes()
+                if observed_count > best_count:
+                    best_count = observed_count
+                if observed_count >= target_count:
+                    break
+
+            if best_count > current_count:
+                current_count = best_count
+                stagnant_rounds = 0
+                print(f"  滚动加载后评论节点增加到 {current_count} 条 (第 {round_index} 轮)")
+                if progress_callback:
+                    progress_callback(
+                        min(current_count, target_count),
+                        target_count,
+                        f'正在加载评论... 当前 {current_count}/{target_count}'
+                    )
+                scroll_targets = self._find_comment_scroll_targets()
+            else:
+                stagnant_rounds += 1
+                print(f"  第 {round_index} 轮滚动后评论节点无增长 (当前 {current_count} 条)")
+
+                # 商品页首次未命中评论节点时，自动重试进入评论区域，避免看起来“无动作”。
+                if current_count == 0 and not retried_comment_entry:
+                    print("  尝试重新进入评论区域并展开全部评论...")
+                    try:
+                        self._click_comment_tab()
+                        time.sleep(0.3)
+                        self._click_show_all_comments()
+                        time.sleep(0.3)
+                    except Exception as retry_err:
+                        print(f"  重新进入评论区域失败: {retry_err}")
+                    retried_comment_entry = True
+                    scroll_targets = self._find_comment_scroll_targets()
+                    continue
+
+                # 连续无增长时做一次短距离滚动触发懒加载。
+                try:
+                    self.driver.execute_script("""
+                        window.scrollBy(0, Math.max(480, Math.floor(window.innerHeight * 0.8)));
+                        window.dispatchEvent(new Event('scroll'));
+                    """)
+                    time.sleep(0.3)
+                    self.driver.execute_script("""
+                        window.scrollBy(0, -120);
+                        window.dispatchEvent(new Event('scroll'));
+                    """)
+                except Exception:
+                    pass
+
+                # 当前页面始终无可识别评论节点时，尽快进入提取阶段，避免长时间空等。
+                if current_count == 0 and stagnant_rounds >= 2:
+                    print("  当前页面暂未检测到评论节点，提前进入提取阶段")
+                    break
+
+                if stagnant_rounds >= 3:
+                    print("  连续多轮无增长，结束滚动加载")
+                    break
+
+        return current_count
     
     def _extract_comments(self, product_name, item_id):
         """提取当前页面的评论"""
@@ -1638,6 +2083,8 @@ class TaobaoCommentCrawler:
                        'rate.tmall.com' in current_url or
                        (is_jd and ('#comment' in current_url or 
                                   self._check_jd_comment_section())))
+
+        scroll_targets = self._find_comment_scroll_targets()
         
         if is_rate_page:
             print("  检测到在评价详情页面，使用专用提取方法...")
@@ -1645,12 +2092,41 @@ class TaobaoCommentCrawler:
             time.sleep(0.05)  # 最小等待50ms
             # 快速滚动加载更多评论
             print("  滚动加载更多评论...")
-            for i in range(2):  # 保持2次
-                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(0.05)  # 最小等待50ms
+            if scroll_targets:
+                print(f"  找到 {len(scroll_targets)} 个可滚动评论容器")
+
+            last_count = self._count_loaded_comment_nodes()
+            no_change_count = 0
+
+            for _ in range(4):
+                if self._check_for_blocking_dialog():
+                    print("  【警告】检测到登录框或验证码，停止滚动")
+                    break
+
+                if not self._scroll_comment_targets(scroll_targets):
+                    break
+
+                try:
+                    WebDriverWait(self.driver, 0.8).until(
+                        lambda driver: self._count_loaded_comment_nodes() > last_count
+                    )
+                except TimeoutException:
+                    pass
+
+                current_count = self._count_loaded_comment_nodes()
+                if current_count > last_count:
+                    last_count = current_count
+                    no_change_count = 0
+                else:
+                    no_change_count += 1
+                    if no_change_count >= 2:
+                        break
         else:
             # 先尝试滚动到评论区
             try:
+                if scroll_targets:
+                    self._scroll_comment_targets(scroll_targets)
+                    time.sleep(0.05)  # 最小等待50ms
                 self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.6);")
                 time.sleep(0.05)  # 最小等待50ms
                 # 再次滚动到底部
@@ -1715,21 +2191,207 @@ class TaobaoCommentCrawler:
         
         # 【方案三】如果JSON提取失败，尝试使用DOM选择器提取
         print("  JSON提取未找到评论，尝试DOM选择器...")
-        comments = self._extract_comments_precise(product_name, item_id)
-        
-        if comments:
-            print(f"  ✓ 从DOM选择器成功提取 {len(comments)} 条评论")
+        dom_comments = self._extract_comments_precise(product_name, item_id)
+
+        if dom_comments:
+            if comments:
+                existing_contents = {c['content'] for c in comments}
+                for c in dom_comments:
+                    if c['content'] not in existing_contents:
+                        comments.append(c)
+                        existing_contents.add(c['content'])
+                print(f"  ✓ 从DOM选择器补充后共 {len(comments)} 条评论")
+                return comments
+
+            print(f"  ✓ 从DOM选择器成功提取 {len(dom_comments)} 条评论")
+            return dom_comments
+        elif comments:
+            print(f"  保留已提取的 {len(comments)} 条评论")
             return comments
         
         # 如果精确方法没找到，尝试备用方法
         print("  精确提取未找到评论，尝试备用方法...")
-        comments = self._extract_comments_fallback(product_name, item_id)
-        
+        fallback_comments = self._extract_comments_fallback(product_name, item_id)
+
+        if fallback_comments:
+            if comments:
+                existing_contents = {c['content'] for c in comments}
+                for c in fallback_comments:
+                    if c['content'] not in existing_contents:
+                        comments.append(c)
+                        existing_contents.add(c['content'])
+                print(f"  ✓ 从备用方法补充后共 {len(comments)} 条评论")
+                return comments
+
+            print(f"  ✓ 从备用方法成功提取 {len(fallback_comments)} 条评论")
+            return fallback_comments
+
         if comments:
-            print(f"  ✓ 从备用方法成功提取 {len(comments)} 条评论")
-        else:
-            print("  ✗ 所有方法都未能提取到评论")
-        
+            print(f"  保留已提取的 {len(comments)} 条评论")
+            return comments
+
+        print("  ✗ 所有方法都未能提取到评论")
+        return comments
+
+    def _collect_rate_page_comments(self, product_name, item_id, seen_signatures=None):
+        """收集当前已经加载到评价页 DOM 里的评论。"""
+        comments = []
+        if seen_signatures is None:
+            seen_signatures = set()
+
+        def build_comment_signature(comment):
+            review_time = comment.get('review_time')
+            if hasattr(review_time, 'isoformat'):
+                review_time_key = review_time.isoformat()
+            elif review_time:
+                review_time_key = str(review_time)
+            else:
+                review_time_key = ''
+
+            return (
+                (comment.get('content') or '').strip(),
+                review_time_key,
+                str(comment.get('rating') or ''),
+                (comment.get('user_name') or '').strip(),
+            )
+
+        try:
+            comment_time_map = {}
+            try:
+                comment_containers = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    '.Comment--H5QmJwe9, [class*="Comment--"], .rate-item, .rate-list-item, .tm-rate-item, .comment-item, [class*="RateItem"], [class*="CommentItem"], [data-spm*="rate"]'
+                )
+                for container in comment_containers:
+                    try:
+                        content_elem = container.find_element(
+                            By.CSS_SELECTOR,
+                            '.content--uonoOhaz, [class*="content--"], .rate-content, [class*="rate-content"]'
+                        )
+                        content = content_elem.text.strip()
+                        if content and content not in comment_time_map:
+                            comment_time_map[content] = self._extract_time(container)
+                    except Exception:
+                        try:
+                            text = (container.text or '').strip()
+                            if not text:
+                                continue
+                            for line in text.splitlines():
+                                line = line.strip()
+                                if line and len(line) >= 5 and line not in comment_time_map:
+                                    comment_time_map[line] = self._extract_time(container)
+                                    break
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+            script = """
+            (function() {
+                var results = [];
+                var strictExclude = [
+                    '登录', '注册', '购物车', '收藏夹', '我的订单', '我的淘宝',
+                    '立即购买', '加入购物车', '确认收货', '淘宝网', '淘宝',
+                    '天猫', '返回顶部', '上一页', '下一页', '页码'
+                ];
+                var selectors = [
+                    '.Comment--H5QmJwe9', '[class*="Comment--"]',
+                    '.rate-item', '.rate-list-item', '.tm-rate-item',
+                    '.comment-item', '[class*="RateItem"]', '[class*="CommentItem"]',
+                    '.rate-grid tr', '.rate-list tr', 'table tr',
+                    'p', 'div > span', '.content', '[class*="content"]',
+                    '[data-spm*="rate"]'
+                ];
+
+                function addCandidate(rawText) {
+                    var text = (rawText || '').trim();
+                    if (!text) return;
+
+                    var lines = text.split('\n').map(function(line) { return line.trim(); }).filter(function(line) { return line; });
+                    var candidate = '';
+
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = lines[i];
+                        if (/^20\d{2}[-/]\d{1,2}[-/]\d{1,2}/.test(line)) continue;
+                        if (/^\d{4}[-/]\d{1,2}/.test(line)) continue;
+                        if (line.length < 5) continue;
+                        if (line.indexOf('：') !== -1 && line.length < 20) continue;
+                        if (strictExclude.some(function(kw) { return line.indexOf(kw) !== -1; })) continue;
+                        candidate = line;
+                        break;
+                    }
+
+                    if (!candidate && text.length >= 5 && text.length <= 800) {
+                        var hasExclude = strictExclude.some(function(kw) { return text.indexOf(kw) !== -1; });
+                        if (!hasExclude) {
+                            candidate = text;
+                        }
+                    }
+
+                    if (candidate && !results.some(function(item) { return item.text === candidate; })) {
+                        results.push({text: candidate});
+                    }
+                }
+
+                selectors.forEach(function(selector) {
+                    document.querySelectorAll(selector).forEach(function(el) {
+                        addCandidate(el.innerText || '');
+                    });
+                });
+
+                return results.slice(0, 200);
+            })();
+            """
+
+            results = self.driver.execute_script(script)
+
+            if results:
+                print(f"  从评价页面JavaScript提取到 {len(results)} 条候选评论")
+                batch_signatures = set()
+
+                for result in results:
+                    if isinstance(result, dict):
+                        text = (result.get('content') or result.get('text') or '').strip()
+                        time_text = (result.get('time') or '').strip()
+                    else:
+                        text = str(result).strip()
+                        time_text = ''
+
+                    if not text:
+                        continue
+
+                    if not self._is_valid_comment(text, product_name):
+                        continue
+
+                    review_time = comment_time_map.get(text)
+                    if not review_time and time_text:
+                        review_time = self._parse_time(time_text)
+
+                    comment = {
+                        'product_id': item_id,
+                        'product_name': product_name,
+                        'content': text,
+                        'rating': None,
+                        'review_time': review_time,
+                        'source': 'taobao_crawler'
+                    }
+
+                    signature = build_comment_signature(comment)
+                    if signature in seen_signatures or signature in batch_signatures:
+                        continue
+
+                    batch_signatures.add(signature)
+                    comments.append(comment)
+
+                print(f"  验证后剩余 {len(comments)} 条有效评论")
+            else:
+                print("  JavaScript提取未找到评论")
+
+        except Exception as e:
+            print(f"  从评价页面提取评论出错: {e}")
+            import traceback
+            traceback.print_exc()
+
         return comments
     
     def _extract_comments_from_rate_page(self, product_name, item_id):
@@ -1738,52 +2400,89 @@ class TaobaoCommentCrawler:
         这个页面结构与商品详情页不同，需要特殊处理
         """
         comments = []
+
+        def build_comment_signature(comment):
+            review_time = comment.get('review_time')
+            if hasattr(review_time, 'isoformat'):
+                review_time_key = review_time.isoformat()
+            elif review_time:
+                review_time_key = str(review_time)
+            else:
+                review_time_key = ''
+
+            return (
+                (comment.get('content') or '').strip(),
+                review_time_key,
+                str(comment.get('rating') or ''),
+                (comment.get('user_name') or '').strip(),
+            )
         
         try:
             # 等待评论加载
-            time.sleep(0.05)  # 最小等待50ms
-            
+            time.sleep(0.1)
+
             # 快速滚动加载评论
             print("  评价页面：快速滚动加载评论...")
-            last_height = 0
             scroll_start_time = time.time()
-            max_scroll_time = 0.3  # 减少到0.3秒
+            max_scroll_time = 1.5
+            last_count = self._count_loaded_comment_nodes()
             no_change_count = 0
-            
-            for scroll in range(2):  # 保持2次滚动
-                # 检查是否超时
+
+            for scroll in range(6):
                 if time.time() - scroll_start_time > max_scroll_time:
-                    print(f"  滚动加载超时，停止")
+                    print("  滚动加载超时，停止")
                     break
-                
-                # 检查是否有阻断弹窗
+
+                if self._check_for_blocking_dialog():
+                    print("  【警告】检测到登录框或验证码，停止滚动")
+                    break
+
+                scroll_targets = self._find_comment_scroll_targets()
+                if scroll == 0 and scroll_targets:
+                    print(f"  发现 {len(scroll_targets)} 个可滚动评论容器")
+
+                if not self._scroll_comment_targets(scroll_targets):
+                    break
+
                 try:
-                    if self._check_for_blocking_dialog():
-                        print("  【警告】检测到登录框或验证码，停止滚动")
-                        break
-                except:
+                    WebDriverWait(self.driver, 0.8).until(
+                        lambda driver: self._count_loaded_comment_nodes() > last_count
+                    )
+                except TimeoutException:
                     pass
-                
-                # 执行滚动
-                try:
-                    self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                except:
-                    break
-                
-                time.sleep(0.03)  # 最小等待30ms
-                
-                # 快速检查页面高度
-                try:
-                    new_height = self.driver.execute_script("return document.body.scrollHeight;")
-                    if new_height == last_height:
-                        no_change_count += 1
-                        if no_change_count >= 1:
-                            break
-                    else:
-                        no_change_count = 0
-                        last_height = new_height
-                except:
-                    break
+
+                current_count = self._count_loaded_comment_nodes()
+                if current_count > last_count:
+                    print(f"  评论节点增加到 {current_count} 个")
+                    last_count = current_count
+                    no_change_count = 0
+                else:
+                    no_change_count += 1
+                    if no_change_count >= 2:
+                        break
+
+                time.sleep(0.05)
+
+            # 先从评论容器里建立内容到时间的映射，后续JS结果可以直接补齐时间字段
+            comment_time_map = {}
+            try:
+                comment_containers = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    '.Comment--H5QmJwe9, [class*="Comment--"]'
+                )
+                for container in comment_containers:
+                    try:
+                        content_elem = container.find_element(
+                            By.CSS_SELECTOR,
+                            '.content--uonoOhaz, [class*="content--"]'
+                        )
+                        content = content_elem.text.strip()
+                        if content and content not in comment_time_map:
+                            comment_time_map[content] = self._extract_time(container)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
             
             # 方法1: 使用JavaScript提取评价页面的评论
             script = """
@@ -1926,19 +2625,111 @@ class TaobaoCommentCrawler:
             
             if results:
                 print(f"  从评价页面JavaScript提取到 {len(results)} 条候选评论")
-                for text in results:
+                seen = set()
+                for result in results:
+                    if isinstance(result, dict):
+                        text = (result.get('content') or result.get('text') or '').strip()
+                        time_text = (result.get('time') or '').strip()
+                    else:
+                        text = str(result).strip()
+                        time_text = ''
+
+                    if not text or text in seen:
+                        continue
+                    seen.add(text)
+
                     if self._is_valid_comment(text, product_name):
+                        review_time = comment_time_map.get(text)
+                        if not review_time and time_text:
+                            review_time = self._parse_time(time_text)
+
                         comments.append({
                             'product_id': item_id,
                             'product_name': product_name,
                             'content': text,
                             'rating': None,
-                            'review_time': None,
+                            'review_time': review_time,
                             'source': 'taobao_crawler'
                         })
                 print(f"  验证后剩余 {len(comments)} 条有效评论")
             else:
                 print("  JavaScript提取未找到评论")
+
+            # 继续下滚并增量收集后续加载的评论
+            seen_signatures = {build_comment_signature(comment) for comment in comments}
+            scroll_start_time = time.time()
+            max_scroll_time = 12.0
+            max_scroll_rounds = 20
+            no_change_count = 0
+            last_count = self._count_loaded_comment_nodes()
+
+            if comments:
+                print(f"  初始已提取 {len(comments)} 条评论，继续下滚加载更多...")
+
+            for scroll_round in range(max_scroll_rounds):
+                if time.time() - scroll_start_time > max_scroll_time:
+                    print("  滚动加载超时，停止")
+                    break
+
+                if len(comments) >= 200:
+                    print("  已达到评价页提取上限，停止滚动")
+                    break
+
+                if self._check_for_blocking_dialog():
+                    print("  【警告】检测到登录框或验证码，停止滚动")
+                    break
+
+                scroll_targets = self._find_comment_scroll_targets()
+                if scroll_round == 0 and scroll_targets:
+                    print(f"  发现 {len(scroll_targets)} 个可滚动评论容器")
+
+                if not self._scroll_comment_targets(scroll_targets):
+                    break
+
+                try:
+                    WebDriverWait(self.driver, 1.0).until(
+                        lambda driver: self._count_loaded_comment_nodes() > last_count
+                    )
+                except TimeoutException:
+                    pass
+
+                current_count = self._count_loaded_comment_nodes()
+                if current_count > last_count:
+                    print(f"  评论节点增加到 {current_count} 个")
+                    last_count = current_count
+
+                time.sleep(0.15)
+
+                batch_comments = self._collect_rate_page_comments(product_name, item_id, seen_signatures)
+                new_added = 0
+                for comment in batch_comments:
+                    signature = build_comment_signature(comment)
+                    if signature in seen_signatures:
+                        continue
+                    seen_signatures.add(signature)
+                    comments.append(comment)
+                    new_added += 1
+
+                if new_added:
+                    print(f"  第 {scroll_round + 1} 轮新增 {new_added} 条，累计 {len(comments)} 条")
+                    no_change_count = 0
+                else:
+                    no_change_count += 1
+                    if no_change_count >= 3:
+                        break
+
+            if len(comments) < 200 and not self._check_for_blocking_dialog():
+                final_batch = self._collect_rate_page_comments(product_name, item_id, seen_signatures)
+                final_added = 0
+                for comment in final_batch:
+                    signature = build_comment_signature(comment)
+                    if signature in seen_signatures:
+                        continue
+                    seen_signatures.add(signature)
+                    comments.append(comment)
+                    final_added += 1
+                if final_added:
+                    print(f"  最终补充 {final_added} 条，累计 {len(comments)} 条")
                 
         except Exception as e:
             print(f"  从评价页面提取评论出错: {e}")
@@ -1947,42 +2738,47 @@ class TaobaoCommentCrawler:
         
         return comments
     
-    def _extract_comments_from_json(self, product_name, item_id):
+    def _extract_comments_from_json(self, product_name, item_id, page_source=None):
         """
         从页面JSON数据中提取评论（淘宝2025新版）
         淘宝2025新版将评论数据以JSON格式嵌入在页面script中
         """
         comments = []
-        
+
         try:
-            # 获取页面源码
-            page_source = self.driver.page_source
-            
-            # 方法1: 提取 rateVO 对象（淘宝2025新版评论数据结构）
-            # 格式: "rateVO":{"totalCount":"2000+","group":{"items":[...]}}
+            allow_direct_fetch = page_source is None
+            if page_source is None:
+                page_source = self.driver.page_source
+
+            rate_detail = self._extract_tmall_rate_detail_jsonp(page_source)
+            if rate_detail:
+                rate_comments = self._extract_tmall_rate_list_comments(rate_detail, product_name, item_id)
+                if rate_comments:
+                    paginator = rate_detail.get('paginator', {})
+                    print(f"  [JSONP解析] 第 {paginator.get('page', 1)} 页找到 {len(rate_comments)} 条评论")
+                    return rate_comments
+
             rate_patterns = [
                 r'"rateVO":(\{[^}]*"group"[^}]*\{[^}]*"items"[^}]*\}\s*\})',
                 r'"rateVO":(\{[^}]*"totalCount"[^}]*"group"[^}]*\})',
             ]
-            
+
             for pattern in rate_patterns:
                 rate_match = re.search(pattern, page_source, re.DOTALL)
                 if rate_match:
                     try:
                         rate_json_str = rate_match.group(1)
-                        # 修复可能的JSON格式问题
                         rate_json_str = self._fix_json_string(rate_json_str)
                         rate_data = json.loads(rate_json_str)
-                        
+
                         items = rate_data.get('group', {}).get('items', [])
                         print(f"  [JSON解析] 找到 {len(items)} 条评论数据")
-                        
+
                         for item in items:
                             content = item.get('content', '').strip()
                             if not content:
                                 continue
-                            
-                            # 解析时间 - 尝试多个可能的时间字段名
+
                             review_time = None
                             time_fields = ['dateTime', 'rateDate', 'timestamp', 'createTime', 'time', 'date', 'gmtCreate', 'created']
                             for time_field in time_fields:
@@ -1991,10 +2787,8 @@ class TaobaoCommentCrawler:
                                     review_time = self._parse_time(str(time_value))
                                     if review_time:
                                         break
-                            
-                            # 解析评分（淘宝使用数字表示）
+
                             rating = None
-                            # 从多个可能的评分字段推断
                             rating_fields = ['memberLevel', 'feedback', 'rate', 'star', 'score']
                             for rating_field in rating_fields:
                                 rating_value = item.get(rating_field)
@@ -2004,8 +2798,7 @@ class TaobaoCommentCrawler:
                                         break
                                     except:
                                         pass
-                            
-                            # 构建评论字典
+
                             comment = {
                                 'product_id': item_id,
                                 'product_name': product_name,
@@ -2017,56 +2810,49 @@ class TaobaoCommentCrawler:
                                 'sku_info': item.get('skuInfo', ''),
                                 'feed_id': item.get('feedId', ''),
                             }
-                            
-                            # 验证评论有效性
+
                             if self._is_valid_comment(content, product_name):
                                 comments.append(comment)
-                        
+
                         if comments:
                             print(f"  [JSON解析] 成功提取 {len(comments)} 条有效评论")
                             return comments
-                            
+
                     except json.JSONDecodeError as e:
                         print(f"  [JSON解析] JSON解析失败: {e}")
                         continue
                     except Exception as e:
                         print(f"  [JSON解析] 处理失败: {e}")
                         continue
-            
-            # 方法2: 尝试提取完整的ICE_APP_CONTEXT数据（淘宝2025新版格式）
-            # 格式: !(function () {var a = window.__ICE_APP_CONTEXT__ || {};var b = {...};...window.__ICE_APP_CONTEXT__=b;})();
+
             ice_match = re.search(r'window\.__ICE_APP_CONTEXT__\s*=\s*({.*?});\s*</script>', page_source, re.DOTALL)
             if not ice_match:
-                # 尝试另一种格式: var b = {...}; window.__ICE_APP_CONTEXT__=b;
                 ice_match = re.search(r'var\s+\w+\s*=\s*({\s*"appData".*?"rateVO".*?});\s*for\s*\(var\s+\w+\s+in', page_source, re.DOTALL)
-            
+
             if ice_match:
                 try:
                     ice_json_str = ice_match.group(1)
                     ice_json_str = self._fix_json_string(ice_json_str)
                     ice_data = json.loads(ice_json_str)
-                    
-                    # 从loaderData.home.data.res.componentsVO.rateVO中提取（淘宝2025新版）
+
                     loader_data = ice_data.get('loaderData', {})
                     home_data = loader_data.get('home', {}).get('data', {})
                     res_data = home_data.get('res', {})
                     components_vo = res_data.get('componentsVO', {})
                     rate_vo = components_vo.get('rateVO', {})
-                    
+
                     if rate_vo:
                         items = rate_vo.get('group', {}).get('items', [])
                         total_count = rate_vo.get('totalCount', '0')
                         print(f"  [ICE上下文] 总评论数: {total_count}, 当前页面: {len(items)} 条")
-                        
+
                         for item in items:
                             content = item.get('content', '').strip()
                             if not content:
                                 continue
-                            
-                            # 清理内容中的转义字符
+
                             content = content.replace('\\n', ' ').replace('\\t', ' ').replace('\\\\', '\\')
-                            
-                            # 解析时间 - 尝试多个可能的时间字段名
+
                             review_time = None
                             time_fields = ['dateTime', 'rateDate', 'timestamp', 'createTime', 'time', 'date', 'gmtCreate', 'created']
                             for time_field in time_fields:
@@ -2075,7 +2861,7 @@ class TaobaoCommentCrawler:
                                     review_time = self._parse_time(str(time_value))
                                     if review_time:
                                         break
-                            
+
                             comment = {
                                 'product_id': item_id,
                                 'product_name': product_name,
@@ -2087,53 +2873,48 @@ class TaobaoCommentCrawler:
                                 'sku_info': item.get('skuInfo', ''),
                                 'feed_id': item.get('feedId', ''),
                             }
-                            
+
                             if self._is_valid_comment(content, product_name):
                                 comments.append(comment)
-                        
+
                         if comments:
                             print(f"  [ICE上下文] 成功提取 {len(comments)} 条有效评论")
                             return comments
-                            
+
                 except json.JSONDecodeError as e:
                     print(f"  [ICE上下文] JSON解析失败: {e}")
                 except Exception as e:
                     print(f"  [ICE上下文] 提取失败: {e}")
-            
-            # 方法3: 检测是否在完整评论页面（点击"查看全部评价"后的页面）
-            # 完整评论页面可能有不同的JSON结构
-            if 'rate.taobao.com' in self.driver.current_url or 'rate.tmall.com' in self.driver.current_url:
+
+            current_url = self.driver.current_url if self.driver else ''
+            if 'rate.taobao.com' in current_url or 'rate.tmall.com' in current_url:
                 print("  [完整评论页] 检测到在完整评论页面")
-                # 在完整评论页面，评论数据可能在不同的script标签中
-                # 尝试查找包含评论数据的JSON
                 full_page_patterns = [
                     r'window\.__INITIAL_STATE__\s*=\s*({.*?});',
                     r'window\.__DATA__\s*=\s*({.*?});',
                     r'"rateList":\s*(\[.*?\])',
                 ]
-                
+
                 for pattern in full_page_patterns:
                     try:
                         match = re.search(pattern, page_source, re.DOTALL)
                         if match:
                             json_str = self._fix_json_string(match.group(1))
                             data = json.loads(json_str)
-                            
-                            # 尝试不同的路径获取评论
+
                             rate_list = None
                             if isinstance(data, dict):
                                 rate_list = data.get('rateList') or data.get('rateDetail', {}).get('rateList')
                             elif isinstance(data, list):
                                 rate_list = data
-                            
+
                             if rate_list:
                                 print(f"  [完整评论页] 找到 {len(rate_list)} 条评论数据")
                                 for item in rate_list:
                                     content = item.get('content') or item.get('rateContent', '')
                                     if content:
                                         content = content.strip()
-                                        
-                                        # 解析时间 - 尝试多个可能的时间字段名
+
                                         review_time = None
                                         time_fields = ['rateDate', 'date', 'dateTime', 'timestamp', 'createTime', 'time', 'gmtCreate', 'created']
                                         for time_field in time_fields:
@@ -2144,12 +2925,11 @@ class TaobaoCommentCrawler:
                                                 review_time = self._parse_time(str(time_value))
                                                 if review_time:
                                                     break
-                                        
-                                        # 解析评分
+
                                         rating = item.get('score')
                                         if not rating and 'rate' in item:
                                             rating = item.get('rate', {}).get('score')
-                                        
+
                                         comment = {
                                             'product_id': item_id,
                                             'product_name': product_name,
@@ -2161,25 +2941,22 @@ class TaobaoCommentCrawler:
                                         }
                                         if self._is_valid_comment(content, product_name):
                                             comments.append(comment)
-                                
+
                                 if comments:
                                     print(f"  [完整评论页] 成功提取 {len(comments)} 条有效评论")
                                     return comments
                     except Exception as e:
                         print(f"  [完整评论页] 解析失败: {e}")
                         continue
-            
-            # 方法4: 通用正则匹配（备用）
-            # 查找所有包含content字段的JSON对象
+
             content_pattern = r'"content"\s*:\s*"([^"]{10,500})"[^}]*"userName"'
             content_matches = re.findall(content_pattern, page_source)
-            
+
             if content_matches:
                 print(f"  [通用匹配] 找到 {len(content_matches)} 条候选评论")
                 for content in content_matches:
-                    # 清理转义字符
                     content = content.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"')
-                    
+
                     if self._is_valid_comment(content, product_name):
                         comments.append({
                             'product_id': item_id,
@@ -2189,18 +2966,377 @@ class TaobaoCommentCrawler:
                             'review_time': None,
                             'source': 'taobao_crawler',
                         })
-                
+
                 if comments:
                     print(f"  [通用匹配] 成功提取 {len(comments)} 条有效评论")
                     return comments
-            
+
+            if allow_direct_fetch:
+                direct_comments = self._extract_comments_from_rate_api(product_name, item_id)
+                if direct_comments:
+                    return direct_comments
+
             return comments
-            
+
         except Exception as e:
             print(f"  [JSON提取] 发生错误: {e}")
             import traceback
             traceback.print_exc()
             return comments
+
+    def _extract_json_object(self, text, start_index):
+        """从指定位置提取平衡的 JSON 对象文本"""
+        try:
+            while start_index < len(text) and text[start_index].isspace():
+                start_index += 1
+
+            if start_index >= len(text) or text[start_index] != '{':
+                return None
+
+            depth = 0
+            in_string = False
+            escape = False
+
+            for index in range(start_index, len(text)):
+                character = text[index]
+
+                if in_string:
+                    if escape:
+                        escape = False
+                    elif character == '\\':
+                        escape = True
+                    elif character == '"':
+                        in_string = False
+                else:
+                    if character == '"':
+                        in_string = True
+                    elif character == '{':
+                        depth += 1
+                    elif character == '}':
+                        depth -= 1
+                        if depth == 0:
+                            return text[start_index:index + 1]
+
+            return None
+        except Exception:
+            return None
+
+    def _extract_tmall_rate_detail_jsonp(self, page_source):
+        """从天猫评价页的 JSONP 响应中提取 rateDetail"""
+        try:
+            for match in re.finditer(r'jsonp\w*\s*\(', page_source):
+                payload = self._extract_json_object(page_source, match.end())
+                if not payload:
+                    continue
+
+                try:
+                    data = json.loads(payload)
+                except Exception:
+                    continue
+
+                rate_detail = data.get('rateDetail')
+                if isinstance(rate_detail, dict):
+                    return rate_detail
+
+            return None
+        except Exception:
+            return None
+
+    def _extract_tmall_rate_list_comments(self, rate_detail, product_name, item_id):
+        """把天猫评价页的 rateList 转成通用评论结构"""
+        comments = []
+
+        try:
+            rate_list = rate_detail.get('rateList') or []
+            if not isinstance(rate_list, list):
+                return comments
+
+            for item in rate_list:
+                if not isinstance(item, dict):
+                    continue
+
+                content = (item.get('rateContent') or item.get('content') or '').strip()
+                if not content:
+                    continue
+
+                review_time = None
+                for time_field in ['rateDate', 'gmtCreateTime', 'tradeEndTime', 'createTime', 'dateTime', 'time', 'date']:
+                    time_value = item.get(time_field)
+                    if time_value:
+                        if isinstance(time_value, dict) and 'time' in time_value:
+                            time_value = time_value.get('time')
+                        review_time = self._parse_time(str(time_value))
+                        if review_time:
+                            break
+
+                rating = None
+                for rating_field in ['score', 'dsr', 'displayRateSum', 'rate', 'star']:
+                    rating_value = item.get(rating_field)
+                    if rating_value not in (None, ''):
+                        try:
+                            rating = int(float(rating_value))
+                            break
+                        except Exception:
+                            continue
+
+                comment = {
+                    'product_id': item_id,
+                    'product_name': product_name,
+                    'content': content,
+                    'rating': rating,
+                    'review_time': review_time,
+                    'source': 'taobao_crawler',
+                    'user_name': item.get('displayUserNick') or item.get('userName') or '',
+                    'sku_info': item.get('auctionSku') or item.get('skuInfo') or '',
+                    'feed_id': item.get('id') or item.get('feedId') or '',
+                }
+
+                if self._is_valid_comment(content, product_name):
+                    comments.append(comment)
+
+            return comments
+        except Exception:
+            return comments
+
+    def _build_rate_page_candidates(self, item_id):
+        """构造可直接请求的评价页候选 URL。"""
+        candidates = []
+
+        def add_candidate(url):
+            if url and url not in candidates:
+                candidates.append(url)
+
+        current_url = self.driver.current_url if self.driver else ''
+        current_url_lower = (current_url or '').lower()
+        seller_id = getattr(self, '_current_seller_id', None)
+
+        if not seller_id and self.driver and 'tmall.com' in current_url_lower:
+            seller_id = self._extract_tmall_seller_id()
+
+        if 'rate.tmall.com' in current_url_lower or 'rate.taobao.com' in current_url_lower:
+            add_candidate(current_url)
+
+        if 'tmall.com' in current_url_lower or seller_id:
+            if seller_id:
+                add_candidate(
+                    f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId={seller_id}&order=3&currentPage=1'
+                )
+                add_candidate(
+                    f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&sellerId={seller_id}&order=3'
+                )
+
+            add_candidate(f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&order=3&currentPage=1')
+            add_candidate(f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}&order=3')
+            add_candidate(f'https://rate.tmall.com/list_detail_rate.htm?itemId={item_id}')
+
+        add_candidate(f'https://rate.taobao.com/detailCommon.htm?auctionNumId={item_id}')
+        add_candidate(f'https://rate.taobao.com/user-rate-.htm?auctionNumId={item_id}')
+
+        return candidates
+
+    def _build_cookie_header(self):
+        """把 Selenium cookies 拼成 HTTP Cookie 头。"""
+        cookies = []
+
+        if self.driver:
+            try:
+                cookies = self.driver.get_cookies()
+            except Exception:
+                cookies = []
+
+        if not cookies and self._saved_cookies:
+            cookies = self._saved_cookies
+
+        cookie_parts = []
+        for cookie in cookies:
+            name = cookie.get('name')
+            value = cookie.get('value')
+            if name and value is not None:
+                cookie_parts.append(f'{name}={value}')
+
+        return '; '.join(cookie_parts)
+
+    def _fetch_url_text(self, url, referer=None, timeout=8, prefer_requests=False):
+        """使用浏览器 cookies 直接请求页面内容。"""
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Cache-Control': 'no-cache',
+            'Pragma': 'no-cache',
+            'Accept-Encoding': 'identity',
+        }
+
+        cookie_header = self._build_cookie_header()
+        if cookie_header:
+            headers['Cookie'] = cookie_header
+
+        if referer:
+            headers['Referer'] = referer
+
+        def fetch_with_requests():
+            import requests
+
+            try:
+                from requests.packages.urllib3.exceptions import InsecureRequestWarning
+                requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+            except Exception:
+                pass
+
+            session = requests.Session()
+            session.trust_env = False
+            session.proxies.update({'http': None, 'https': None})
+            response = session.get(url, headers=headers, timeout=timeout, verify=False)
+            response.raise_for_status()
+            response.encoding = response.apparent_encoding or response.encoding or 'utf-8'
+            return response.text
+
+        def fetch_with_urllib():
+            from urllib.request import Request, urlopen
+            import gzip
+
+            request = Request(url, headers=headers)
+            with urlopen(request, timeout=timeout) as response:
+                raw_body = response.read()
+                content_encoding = (response.headers.get('Content-Encoding') or '').lower()
+                if 'gzip' in content_encoding:
+                    try:
+                        raw_body = gzip.decompress(raw_body)
+                    except Exception:
+                        pass
+
+                encoding = response.headers.get_content_charset() or 'utf-8'
+                try:
+                    return raw_body.decode(encoding, errors='replace')
+                except Exception:
+                    return raw_body.decode('utf-8', errors='replace')
+
+        try:
+            if prefer_requests:
+                try:
+                    return fetch_with_requests()
+                except Exception as request_err:
+                    print(f"  [直连评价接口] requests 请求失败，回退 urllib: {request_err}")
+                    return fetch_with_urllib()
+
+            try:
+                return fetch_with_urllib()
+            except Exception as urllib_err:
+                print(f"  [直连评价接口] urllib 请求失败，回退 requests: {urllib_err}")
+                return fetch_with_requests()
+        except Exception as e:
+            print(f"  [直连评价接口] 请求失败: {e}")
+            return None
+
+    def _extract_comments_from_rate_api(self, product_name, item_id, referer=None, max_comments=100):
+        """直接请求评价页并分页复用现有解析逻辑。"""
+        try:
+            print("  [直连评价接口] 尝试直接请求评价页...")
+            referer = referer or (self.driver.current_url if self.driver else None)
+
+            def build_comment_signature(comment):
+                review_time = comment.get('review_time')
+                if hasattr(review_time, 'isoformat'):
+                    review_time_key = review_time.isoformat()
+                elif review_time:
+                    review_time_key = str(review_time)
+                else:
+                    review_time_key = ''
+
+                return (
+                    (comment.get('content') or '').strip(),
+                    review_time_key,
+                    str(comment.get('rating') or ''),
+                    (comment.get('user_name') or '').strip(),
+                )
+
+            def build_page_url(base_url, page_number):
+                from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+                parsed = urlsplit(base_url)
+                query_pairs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+                query_pairs['currentPage'] = str(page_number)
+                return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs, doseq=True), parsed.fragment))
+
+            comments = []
+            seen_signatures = set()
+            max_pages = 15
+
+            def merge_comments(new_comments):
+                new_added = 0
+                for comment in new_comments:
+                    signature = build_comment_signature(comment)
+                    if signature in seen_signatures:
+                        continue
+                    seen_signatures.add(signature)
+                    comments.append(comment)
+                    new_added += 1
+                return new_added
+
+            for rate_url in self._build_rate_page_candidates(item_id):
+                rate_url_lower = rate_url.lower()
+                is_tmall_rate = 'rate.tmall.com' in rate_url_lower
+
+                if is_tmall_rate:
+                    print("  [直连评价接口] 检测到天猫评价页，开始分页抓取...")
+                    for page_number in range(1, max_pages + 1):
+                        if len(comments) >= max_comments:
+                            break
+
+                        page_url = build_page_url(rate_url, page_number)
+                        print(f"  [直连评价接口] 请求第 {page_number} 页: {page_url}")
+                        page_source = self._fetch_url_text(
+                            page_url,
+                            referer=referer,
+                            timeout=8,
+                            prefer_requests=(page_number > 1)
+                        )
+                        if not page_source:
+                            if page_number == 1:
+                                break
+                            print(f"  [直连评价接口] 第 {page_number} 页请求失败，停止分页")
+                            break
+
+                        page_comments = self._extract_comments_from_json(product_name, item_id, page_source=page_source)
+                        if not page_comments:
+                            preview = (page_source or '')[:200].replace('\n', ' ').replace('\r', ' ')
+                            print(f"  [直连评价接口] 第 {page_number} 页响应预览: {preview}")
+                            if page_number == 1:
+                                break
+                            print(f"  [直连评价接口] 第 {page_number} 页未提取到评论，停止分页")
+                            break
+
+                        new_added = merge_comments(page_comments)
+                        if new_added:
+                            print(f"  [直连评价接口] 第 {page_number} 页新增 {new_added} 条，累计 {len(comments)} 条")
+                        else:
+                            print(f"  [直连评价接口] 第 {page_number} 页没有新增评论，停止分页")
+                            break
+
+                        if len(page_comments) < 20:
+                            break
+
+                    if comments:
+                        print(f"  [直连评价接口] 成功提取 {len(comments)} 条评论")
+                        return comments[:max_comments]
+
+                else:
+                    print(f"  [直连评价接口] 请求: {rate_url}")
+                    page_source = self._fetch_url_text(rate_url, referer=referer, timeout=8, prefer_requests=False)
+                    if not page_source:
+                        continue
+
+                    page_comments = self._extract_comments_from_json(product_name, item_id, page_source=page_source)
+                    if page_comments:
+                        new_added = merge_comments(page_comments)
+                        if new_added:
+                            print(f"  [直连评价接口] 成功提取 {len(comments)} 条评论")
+                            return comments[:max_comments]
+
+            return comments[:max_comments]
+        except Exception as e:
+            print(f"  [直连评价接口] 解析失败: {e}")
+            return []
     
     def _fix_json_string(self, json_str):
         """
@@ -2934,13 +4070,18 @@ class TaobaoCommentCrawler:
     def _extract_time(self, container):
         """提取评论时间"""
         try:
-            time_selectors = ['.rate-grid-date', '.tm-rate-date', 'time', '.date']
+            time_selectors = [
+                '.meta--PLijz6qf, [class*="meta--"], [class*="time--"], [class*="date--"]',
+                '.comment-time, .review-time, .order-info, .comment-date, .tm-rate-date',
+                '.rate-grid-date', '.tm-rate-date', 'time', '.date'
+            ]
             for sel in time_selectors:
                 try:
                     elem = container.find_element(By.CSS_SELECTOR, sel)
                     time_text = elem.text.strip()
-                    # 解析时间格式
-                    return self._parse_time(time_text)
+                    if time_text:
+                        # 解析时间格式
+                        return self._parse_time(time_text)
                 except NoSuchElementException:
                     continue
         except:
@@ -2993,7 +4134,7 @@ class TaobaoCommentCrawler:
                 return datetime(int(year), int(month), int(day))
             
             # 4. 尝试解析 "2024年01月15日" 格式（完整中文日期）
-            match = re.match(r'(\d{4})年(\d{2})月(\d{2})日', time_text)
+            match = re.match(r'(\d{4})年(\d{1,2})月(\d{1,2})日', time_text)
             if match:
                 year, month, day = match.groups()
                 return datetime(int(year), int(month), int(day))
@@ -3057,10 +4198,57 @@ class TaobaoCommentCrawler:
         """翻到下一页"""
         try:
             print("  尝试翻到下一页...")
+
+            current_url = self.driver.current_url
+            if 'rate.tmall.com' in current_url or 'rate.taobao.com' in current_url:
+                from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+                parsed = urlsplit(current_url)
+                query_pairs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+
+                current_page = 1
+                for key in ['currentPage', 'pageNo', 'page', 'currentPageNum']:
+                    raw_value = query_pairs.get(key)
+                    if raw_value:
+                        try:
+                            current_page = int(raw_value)
+                            break
+                        except Exception:
+                            continue
+
+                next_page = current_page + 1
+                query_pairs['currentPage'] = str(next_page)
+                query_pairs.pop('pageNo', None)
+                query_pairs.pop('page', None)
+                query_pairs.pop('currentPageNum', None)
+
+                next_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs, doseq=True), parsed.fragment))
+                if next_url == current_url:
+                    print("  评价页已经没有可切换的下一页")
+                    return False
+
+                print(f"  评价页直接跳转到第 {next_page} 页")
+                try:
+                    self.driver.get(next_url)
+                except TimeoutException:
+                    print("  评价页跳转加载超时，继续解析当前页面")
+                time.sleep(0.2)
+                return True
             
-            # 先滚动到页面底部，确保翻页按钮可见
-            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.9);")
-            time.sleep(0.1)  # 最小等待100ms
+            # 先滚动评论容器，再滚动页面底部，确保翻页按钮可见
+            scroll_targets = self._find_comment_scroll_targets()
+            if scroll_targets:
+                print(f"  发现 {len(scroll_targets)} 个可滚动评论容器，先滚动容器")
+                for _ in range(3):
+                    if not self._scroll_comment_targets(scroll_targets):
+                        break
+
+            # 仍然滚动到页面底部，兼容没有独立容器的页面
+            self.driver.execute_script("""
+                var height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                window.scrollTo(0, height);
+                window.dispatchEvent(new Event('scroll'));
+            """)
             
             # XPath 选择器 - 增强版
             xpath_selectors = [
@@ -3205,8 +4393,9 @@ class TaobaoCommentCrawler:
             except Exception as e:
                 print(f"  JavaScript翻页失败: {e}")
             
-            print("  未找到翻页按钮，可能已是最后一页或页面结构不同")
-            return False
+            print("  未找到翻页按钮，继续通过滚动尝试加载更多评论")
+            time.sleep(1.0)
+            return True
             
         except Exception as e:
             print(f"翻页失败: {e}")

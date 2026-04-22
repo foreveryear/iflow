@@ -34,10 +34,10 @@ def test_crawler():
         start_time = time.time()
         
         try:
-            # 爬取评论（只爬1页进行测试）
+            # 爬取评论（按每页约20条估算，先抓取20条用于测试）
             comments = crawler.crawl_comments(
                 item_id=item_id,
-                max_pages=1,
+                max_comments=20,
                 progress_callback=lambda c, t, m: print(f"  [进度] {c}/{t}: {m}")
             )
             

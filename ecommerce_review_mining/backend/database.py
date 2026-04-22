@@ -46,7 +46,7 @@ def get_db():
 
 def init_db():
     """初始化数据库，创建所有表和默认管理员账号"""
-    from models import User, Review, Sentiment, Topic, ReviewTopic, Dictionary, Stopword
+    from models import User, Review, Sentiment, Topic, ReviewTopic, Stopword
     from werkzeug.security import generate_password_hash
     
     # 创建所有表

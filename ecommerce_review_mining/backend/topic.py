@@ -96,7 +96,7 @@ class TopicExtractor:
         if not tokenized_texts:
             return []
         
-        # 创建词典
+        # 构建词汇映射
         self.dictionary = corpora.Dictionary(tokenized_texts)
         
         # 过滤极端频率的词

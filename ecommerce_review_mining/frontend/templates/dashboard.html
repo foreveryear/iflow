@@ -236,6 +236,42 @@
         .data-table tr:hover td {
             background: #fafafa;
         }
+
+        .duplicate-preview-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 18px;
+            margin-bottom: 12px;
+            color: #555;
+            font-size: 13px;
+        }
+
+        .duplicate-preview-meta strong {
+            color: #222;
+        }
+
+        .duplicate-preview-tip {
+            margin-top: 12px;
+            font-size: 13px;
+            color: #888;
+        }
+
+        .duplicate-row-active td {
+            background: #eef2ff !important;
+        }
+
+        .duplicate-detail-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .duplicate-content-cell {
+            max-width: 680px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            line-height: 1.65;
+        }
         
         /* 标签样式 */
         .tag {
@@ -361,6 +397,26 @@
             grid-template-columns: 1fr 1fr;
             gap: 20px;
         }
+
+        .overview-chart-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+
+        .overview-wordcloud-card {
+            margin-top: 20px;
+        }
+
+        .overview-wordcloud-card .word-cloud {
+            min-height: 320px;
+        }
+
+        @media (max-width: 1200px) {
+            .overview-chart-grid {
+                grid-template-columns: 1fr;
+            }
+        }
         
         /* 分页 */
         .pagination {
@@ -420,6 +476,10 @@
         
         /* 管理员菜单 */
         .admin-menu {
+            display: none;
+        }
+
+        .admin-section {
             display: none;
         }
         
@@ -510,33 +570,8 @@
             line-height: 1;
             user-select: none;
         }
-
-        .preprocess-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-            gap: 12px;
-            margin-bottom: 18px;
-        }
-
-        .preprocess-stat {
-            background: #f9faff;
-            border-radius: 8px;
-            padding: 12px;
-            border: 1px solid #eef2ff;
-        }
-
-        .preprocess-stat .label {
-            color: #666;
-            font-size: 12px;
-            margin-bottom: 5px;
-        }
-
-        .preprocess-stat .value {
-            color: #2f3f96;
-            font-weight: 600;
-            font-size: 20px;
-        }
     </style>
+    <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
     <!-- 顶部导航 -->
@@ -561,10 +596,6 @@
                     <span class="icon">📝</span>
                     <span>评论管理</span>
                 </div>
-                <div class="menu-item" data-page="preprocess">
-                    <span class="icon">🧹</span>
-                    <span>数据预处理</span>
-                </div>
                 <div class="menu-item" data-page="sentiment">
                     <span class="icon">😊</span>
                     <span>情感分析</span>
@@ -573,29 +604,20 @@
                     <span class="icon">🔍</span>
                     <span>主题挖掘</span>
                 </div>
-                <div class="menu-item" data-page="export">
-                    <span class="icon">📤</span>
-                    <span>数据导出</span>
-                </div>
-                
-                <div class="menu-divider"></div>
-                <div class="menu-label">管理员功能</div>
-                
-                <div class="menu-item admin-menu" data-page="crawler">
+                <div class="menu-item" data-page="crawler">
                     <span class="icon">🕷️</span>
                     <span>评论爬取</span>
                 </div>
-                <div class="menu-item admin-menu" data-page="import">
+                <div class="menu-item" data-page="import">
                     <span class="icon">📥</span>
                     <span>数据导入</span>
                 </div>
+                
+                <div class="menu-divider admin-section"></div>
+                <div class="menu-label admin-section">管理员功能</div>
                 <div class="menu-item admin-menu" data-page="users">
                     <span class="icon">👥</span>
                     <span>用户管理</span>
-                </div>
-                <div class="menu-item admin-menu" data-page="dictionary">
-                    <span class="icon">📖</span>
-                    <span>词典管理</span>
                 </div>
             </div>
         </div>
@@ -628,7 +650,7 @@
                     </div>
                 </div>
                 
-                <div class="chart-row">
+                <div class="overview-chart-grid">
                     <div class="card">
                         <div class="card-header">情感分布</div>
                         <div class="card-body">
@@ -643,18 +665,10 @@
                     </div>
                 </div>
 
-                <div class="chart-row" style="margin-top: 20px;">
-                    <div class="card">
-                        <div class="card-header">高频关键词词云</div>
-                        <div class="card-body">
-                            <div id="chart-word-cloud" class="word-cloud"></div>
-                        </div>
-                    </div>
-                    <div class="card">
-                        <div class="card-header">主题分布柱状图</div>
-                        <div class="card-body">
-                            <div id="chart-topic-bar" class="chart-container"></div>
-                        </div>
+                <div class="card overview-wordcloud-card">
+                    <div class="card-header">高频关键词词云</div>
+                    <div class="card-body">
+                        <div id="chart-word-cloud" class="word-cloud"></div>
                     </div>
                 </div>
             </div>
@@ -667,7 +681,7 @@
                 </div>
                 
                 <div class="card">
-                    <div class="card-body">
+                    <div class="card-body review-toolbar-panel">
                         <div class="form-row">
                             <div class="form-group">
                                 <label>商品ID</label>
@@ -685,10 +699,13 @@
                                 <label>结束时间</label>
                                 <input type="date" id="filter-end-time">
                             </div>
-                            <div class="form-group" style="display: flex; align-items: flex-end; gap: 10px;">
-                                <button class="btn btn-primary" onclick="loadReviews()">搜索</button>
-                                <button class="btn btn-danger" onclick="deleteSelectedReviews()">批量删除</button>
-                            </div>
+                        </div>
+
+                        <div class="review-toolbar-actions">
+                            <button class="btn btn-primary" onclick="loadReviews()">搜索</button>
+                            <button class="btn btn-secondary" onclick="previewDuplicateReviews()">预览重复组</button>
+                            <button class="btn btn-danger" onclick="deleteDuplicateReviews()">删除重复评论</button>
+                            <button class="btn btn-danger" onclick="deleteSelectedReviews()">批量删除</button>
                         </div>
                     </div>
                 </div>
@@ -717,77 +734,57 @@
                         <div class="pagination" id="reviews-pagination"></div>
                     </div>
                 </div>
-            </div>
 
-            <!-- 数据预处理页面 -->
-            <div id="page-preprocess" class="page-panel">
-                <div class="page-header">
-                    <h2>数据预处理</h2>
-                    <p>自动执行文本清洗、分词、去噪与TF-IDF向量化</p>
-                </div>
-
-                <div class="card">
-                    <div class="card-header">预处理参数</div>
+                <div class="card" id="duplicate-preview-card" style="display: none;">
+                    <div class="card-header">重复评论预览结果</div>
                     <div class="card-body">
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label>商品ID（可选）</label>
-                                <input type="text" id="preprocess-product-id" placeholder="留空表示处理全部评论">
-                            </div>
-                            <div class="form-group">
-                                <label>处理上限</label>
-                                <input type="number" id="preprocess-max-reviews" value="1000" min="100" max="5000" step="100">
-                            </div>
-                            <div class="form-group">
-                                <label>样本展示数</label>
-                                <input type="number" id="preprocess-sample-size" value="10" min="3" max="50">
-                            </div>
-                            <div class="form-group" style="display: flex; align-items: flex-end;">
-                                <button class="btn btn-primary" onclick="runPreprocess()">开始预处理</button>
-                            </div>
+                        <div class="duplicate-preview-meta">
+                            <span>评论总数：<strong id="dup-preview-input-count">0</strong></span>
+                            <span>重复组数：<strong id="dup-preview-group-count">0</strong></span>
+                            <span>可删条数：<strong id="dup-preview-duplicate-count">0</strong></span>
+                            <span>去重后剩余：<strong id="dup-preview-remaining-count">0</strong></span>
                         </div>
+                        <div id="dup-preview-message" class="duplicate-preview-tip" style="margin-top: 0; margin-bottom: 12px;">点击“预览重复组”查看结果</div>
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>组序号</th>
+                                    <th>商品ID</th>
+                                    <th>组内条数</th>
+                                    <th>保留ID</th>
+                                    <th>待删条数</th>
+                                    <th>样例内容</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="dup-preview-table-body">
+                                <tr><td colspan="7" style="text-align: center; color: #888;">暂无预览结果</td></tr>
+                            </tbody>
+                        </table>
+                        <div id="dup-preview-hidden-tip" class="duplicate-preview-tip" style="display: none;"></div>
                     </div>
                 </div>
 
-                <div class="card">
-                    <div class="card-header">预处理结果</div>
+                <div class="card" id="duplicate-detail-card" style="display: none;">
+                    <div class="card-header duplicate-detail-header">
+                        <span>重复组完整评论详情</span>
+                        <button class="btn btn-small btn-warning" onclick="hideDuplicateGroupDetail()">收起详情</button>
+                    </div>
                     <div class="card-body">
-                        <div class="preprocess-grid">
-                            <div class="preprocess-stat">
-                                <div class="label">输入评论数</div>
-                                <div class="value" id="preprocess-input-count">0</div>
-                            </div>
-                            <div class="preprocess-stat">
-                                <div class="label">有效评论数</div>
-                                <div class="value" id="preprocess-processed-count">0</div>
-                            </div>
-                            <div class="preprocess-stat">
-                                <div class="label">去重条数</div>
-                                <div class="value" id="preprocess-duplicate-count">0</div>
-                            </div>
-                            <div class="preprocess-stat">
-                                <div class="label">空文本过滤</div>
-                                <div class="value" id="preprocess-empty-count">0</div>
-                            </div>
-                            <div class="preprocess-stat">
-                                <div class="label">向量维度</div>
-                                <div class="value" id="preprocess-vector-size">0</div>
-                            </div>
-                        </div>
-
-                        <div style="margin: 10px 0 18px; color: #666;" id="preprocess-tfidf-preview">尚未执行预处理</div>
-
+                        <div id="dup-detail-meta" class="duplicate-preview-tip" style="margin-top: 0; margin-bottom: 12px; color: #555;"></div>
                         <table class="data-table">
                             <thead>
                                 <tr>
                                     <th>评论ID</th>
-                                    <th>原始文本（截断）</th>
-                                    <th>清洗后文本（截断）</th>
-                                    <th>分词结果</th>
+                                    <th>状态</th>
+                                    <th>商品名称</th>
+                                    <th>评分</th>
+                                    <th>评论时间</th>
+                                    <th>完整评论内容</th>
                                 </tr>
                             </thead>
-                            <tbody id="preprocess-table-body">
-                                <tr><td colspan="4" style="text-align:center;color:#888;">暂无数据</td></tr>
+                            <tbody id="dup-detail-table-body">
+                                <tr><td colspan="6" style="text-align: center; color: #888;">请选择一个重复组查看详情</td></tr>
                             </tbody>
                         </table>
                     </div>
@@ -823,10 +820,11 @@
                         </div>
                         <div id="sentiment-export-area" style="display: none;">
                             <div style="margin-bottom: 20px; padding: 15px; background: #f9faff; border-radius: 8px;">
-                                <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; text-align: center;">
+                                <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; text-align: center;">
                                     <div>
                                         <div style="font-size: 12px; color: #888; margin-bottom: 5px;">分析评论数</div>
                                         <div style="font-size: 24px; font-weight: 600; color: #667eea;" id="export-total-count">0</div>
+                                        <button class="btn btn-primary" onclick="exportAllInOne()" style="margin-top: 12px;">导出完整分析文件</button>
                                     </div>
                                     <div>
                                         <div style="font-size: 12px; color: #888; margin-bottom: 5px;">正面评论</div>
@@ -836,16 +834,11 @@
                                         <div style="font-size: 12px; color: #888; margin-bottom: 5px;">负面评论</div>
                                         <div style="font-size: 24px; font-weight: 600; color: #ff4d4f;" id="export-negative-count">0</div>
                                     </div>
+                                    <div>
+                                        <div style="font-size: 12px; color: #888; margin-bottom: 5px;">中性评论</div>
+                                        <div style="font-size: 24px; font-weight: 600; color: #faad14;" id="export-neutral-count">0</div>
+                                    </div>
                                 </div>
-                            </div>
-                            <div style="display: flex; gap: 10px; align-items: center;">
-                                <button class="btn btn-primary" onclick="exportSentimentResult()">
-                                    <span style="margin-right: 5px;">📊</span>导出分析结果
-                                </button>
-                                <button class="btn btn-success" onclick="exportSentimentData()">
-                                    <span style="margin-right: 5px;">📄</span>导出评论数据
-                                </button>
-                                <span style="color: #888; font-size: 13px; margin-left: 10px;">导出包含评论内容和分析结果</span>
                             </div>
                         </div>
                     </div>
@@ -901,35 +894,12 @@
                 </div>
             </div>
             
-            <!-- 数据导出页面 -->
-            <div id="page-export" class="page-panel">
-                <div class="page-header">
-                    <h2>数据导出</h2>
-                    <p>导出分析结果数据</p>
-                </div>
-                
-                <div class="card">
-                    <div class="card-header">导出选项</div>
-                    <div class="card-body">
-                        <div class="form-group">
-                            <label>选择导出内容</label>
-                            <select id="export-type">
-                                <option value="sentiment">情感分析结果</option>
-                                <option value="topics">主题关键词（CSV）</option>
-                                <option value="report">分析报告（Markdown）</option>
-                            </select>
-                        </div>
-                        <button class="btn btn-primary" onclick="exportData()">立即导出</button>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- 数据导入页面（管理员） -->
-            <!-- 评论爬取页面（管理员） -->
+            <!-- 数据导入页面 -->
+            <!-- 评论爬取页面 -->
             <div id="page-crawler" class="page-panel">
                 <div class="page-header">
                     <h2>评论爬取</h2>
-                    <p>从电商平台爬取商品评论（仅管理员）</p>
+                    <p>从电商平台爬取商品评论</p>
                 </div>
                 
                 <div class="card">
@@ -976,6 +946,13 @@
                                 </div>
                             </div>
                             <div id="crawler-message" style="color: #666; font-size: 14px;">等待开始爬取...</div>
+                            <div style="margin-top: 16px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                                    <span style="font-size: 14px; color: #333; font-weight: 600;">实时日志</span>
+                                    <span id="crawler-log-count" style="font-size: 12px; color: #999;">0 条</span>
+                                </div>
+                                <pre id="crawler-log-list" style="margin: 0; background: #111827; color: #e5e7eb; border-radius: 8px; padding: 14px; height: 240px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.6; font-family: Consolas, 'Courier New', monospace;">等待任务开始...</pre>
+                            </div>
                         </div>
                         <div style="margin-top: 15px;">
                             <button class="btn btn-small" onclick="refreshCrawlerStatus()">刷新状态</button>
@@ -1001,7 +978,7 @@
             <div id="page-import" class="page-panel">
                 <div class="page-header">
                     <h2>数据导入</h2>
-                    <p>导入评论数据（仅管理员）</p>
+                    <p>导入评论数据</p>
                 </div>
                 
                 <div class="card">
@@ -1073,50 +1050,6 @@
                 </div>
             </div>
             
-            <!-- 词典管理页面（管理员） -->
-            <div id="page-dictionary" class="page-panel">
-                <div class="page-header">
-                    <h2>词典管理</h2>
-                    <p>管理自定义词典和停用词（仅管理员）</p>
-                </div>
-                
-                <div class="card">
-                    <div class="card-header">添加词条</div>
-                    <div class="card-body">
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label>词条内容</label>
-                                <input type="text" id="dict-word" placeholder="输入词条">
-                            </div>
-                            <div class="form-group">
-                                <label>词条类型</label>
-                                <select id="dict-type">
-                                    <option value="custom">自定义词</option>
-                                    <option value="stopword">停用词</option>
-                                </select>
-                            </div>
-                            <div class="form-group" style="display: flex; align-items: flex-end;">
-                                <button class="btn btn-primary" onclick="addDictWord()">添加</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                
-                <div class="chart-row">
-                    <div class="card">
-                        <div class="card-header">自定义词典</div>
-                        <div class="card-body" id="dict-list">
-                            <p style="color: #888;">暂无数据</p>
-                        </div>
-                    </div>
-                    <div class="card">
-                        <div class="card-header">停用词表</div>
-                        <div class="card-body" id="stopwords-list">
-                            <p style="color: #888;">暂无数据</p>
-                        </div>
-                    </div>
-                </div>
-            </div>
         </div>
     </div>
     
@@ -1129,9 +1062,27 @@
         let reviewsPage = 1;
         let usersPage = 1;
         const perPage = 10;
+        let reviewsTotalPages = 0;
+        let reviewsLoading = false;
+        let reviewsQueryKey = '';
         
         // 存储跨页选中的评论ID
         let selectedReviewIds = new Set();
+
+        function createEmptyDuplicatePreviewState() {
+            return {
+                inputCount: 0,
+                duplicateCount: 0,
+                duplicateGroups: 0,
+                remainingCount: 0,
+                groups: [],
+                message: '',
+                selectedGroupIndex: -1
+            };
+        }
+
+        // 存储重复评论预览状态
+        let duplicatePreviewState = createEmptyDuplicatePreviewState();
         
         // 存储情感分析结果
         let sentimentAnalysisData = {
@@ -1146,6 +1097,7 @@
             checkLogin();
             initMenuEvents();
             initUploadArea();
+            initReviewTableEvents();
         });
         
         // 检查登录状态
@@ -1162,6 +1114,7 @@
                     // 显示管理员菜单
                     if (currentUser.role === 'admin') {
                         document.querySelectorAll('.admin-menu').forEach(el => el.style.display = 'flex');
+                        document.querySelectorAll('.admin-section').forEach(el => el.style.display = 'block');
                     }
                     
                     // 加载概览数据
@@ -1205,6 +1158,53 @@
                 });
             }
         }
+
+        function initReviewTableEvents() {
+            const tbody = document.getElementById('reviews-table-body');
+            if (!tbody || tbody.dataset.bound === '1') {
+                return;
+            }
+
+            tbody.dataset.bound = '1';
+            tbody.addEventListener('change', function(event) {
+                const checkbox = event.target.closest('.review-checkbox');
+                if (!checkbox) {
+                    return;
+                }
+
+                const id = parseInt(checkbox.value, 10);
+                if (checkbox.checked) {
+                    selectedReviewIds.add(id);
+                } else {
+                    selectedReviewIds.delete(id);
+                }
+                updateSelectAllCheckbox();
+            });
+        }
+
+        function getReviewQueryKey() {
+            const productId = document.getElementById('filter-product-id').value.trim();
+            const productName = document.getElementById('filter-product-name').value.trim();
+            const startTime = document.getElementById('filter-start-time').value.trim();
+            const endTime = document.getElementById('filter-end-time').value.trim();
+
+            return JSON.stringify({
+                productId,
+                productName,
+                startTime,
+                endTime,
+                perPage
+            });
+        }
+
+        function getReviewFilters() {
+            return {
+                productId: document.getElementById('filter-product-id').value.trim(),
+                productName: document.getElementById('filter-product-name').value.trim(),
+                startTime: document.getElementById('filter-start-time').value.trim(),
+                endTime: document.getElementById('filter-end-time').value.trim()
+            };
+        }
         
         // 切换页面
         function switchPage(pageName) {
@@ -1220,11 +1220,9 @@
             switch(pageName) {
                 case 'overview': loadOverview(); break;
                 case 'reviews': loadReviews(); break;
-                case 'preprocess': resetPreprocessView(); break;
                 case 'sentiment': loadSentimentStats(); break;
                 case 'topic': loadTopics(); break;
                 case 'users': loadUsers(); break;
-                case 'dictionary': loadDictionary(); break;
             }
         }
         
@@ -1261,8 +1259,7 @@
             await Promise.allSettled([
                 loadOverviewSentimentStats(),
                 loadTrendData(),
-                loadKeywordStats(),
-                loadTopicStats()
+                loadKeywordStats()
             ]);
         }
         
@@ -1389,70 +1386,58 @@
             }).join('');
         }
 
-        async function loadTopicStats() {
-            try {
-                const res = await fetch('/api/topic/stats', {credentials: 'include'});
-                const data = await res.json();
-                if (data.code === 200) {
-                    renderTopicBar('chart-topic-bar', data.data || []);
-                }
-            } catch (e) {
-                console.error('加载主题统计失败', e);
-                renderTopicBar('chart-topic-bar', []);
-            }
-        }
-
-        function renderTopicBar(containerId, topics) {
-            let chart = chartInstances[containerId];
-            if (!chart) {
-                chart = echarts.init(document.getElementById(containerId));
-                chartInstances[containerId] = chart;
-            }
-
-            const labels = topics.map(item => item.topic_name || '主题');
-            const values = topics.map(item => item.count || 0);
-
-            chart.setOption({
-                tooltip: { trigger: 'axis' },
-                xAxis: {
-                    type: 'category',
-                    data: labels,
-                    axisLabel: { interval: 0, rotate: labels.length > 6 ? 30 : 0 }
-                },
-                yAxis: { type: 'value' },
-                series: [{
-                    type: 'bar',
-                    data: values,
-                    itemStyle: { color: '#4e6cfb' },
-                    barWidth: '55%'
-                }]
-            });
-        }
-        
         // 加载评论列表
         async function loadReviews(page = 1) {
+            const queryKey = getReviewQueryKey();
+            const filters = getReviewFilters();
+            const tbody = document.getElementById('reviews-table-body');
+
+            if (reviewsQueryKey !== queryKey) {
+                selectedReviewIds.clear();
+            }
+
+            reviewsQueryKey = queryKey;
+
             reviewsPage = page;
-            const productId = document.getElementById('filter-product-id').value;
-            const productName = document.getElementById('filter-product-name').value;
-            const startTime = document.getElementById('filter-start-time').value;
-            const endTime = document.getElementById('filter-end-time').value;
-            
+            reviewsTotalPages = 0;
+            if (tbody) {
+                tbody.innerHTML = '<tr><td colspan="9" class="loading">加载中</td></tr>';
+            }
+
             let url = `/api/reviews?page=${page}&per_page=${perPage}`;
-            if (productId) url += `&product_id=${encodeURIComponent(productId)}`;
-            if (productName) url += `&product_name=${encodeURIComponent(productName)}`;
-            if (startTime) url += `&start_time=${startTime}`;
-            if (endTime) url += `&end_time=${endTime}`;
+            if (filters.productId) url += `&product_id=${encodeURIComponent(filters.productId)}`;
+            if (filters.productName) url += `&product_name=${encodeURIComponent(filters.productName)}`;
+            if (filters.startTime) url += `&start_time=${filters.startTime}`;
+            if (filters.endTime) url += `&end_time=${filters.endTime}`;
+
+            reviewsLoading = true;
             
             try {
                 const res = await fetch(url, {credentials: 'include'});
                 const data = await res.json();
                 
                 if (data.code === 200) {
+                    const responsePage = Number(data.data.page || page);
+                    const pageSize = Number(data.data.per_page || perPage);
+                    const totalCount = Number(data.data.total || 0);
+
+                    reviewsPage = responsePage;
+                    reviewsTotalPages = pageSize > 0 ? Math.ceil(totalCount / pageSize) : 0;
+
                     renderReviewsTable(data.data.items);
                     renderPagination('reviews-pagination', data.data.total, data.data.page, loadReviews);
+
+                    if (page === 1 && totalCount === 0) {
+                        selectedReviewIds.clear();
+                    }
                 }
             } catch (e) {
                 console.error('加载评论失败', e);
+                if (tbody) {
+                    tbody.innerHTML = '<tr><td colspan="9" class="reviews-empty-row" style="text-align: center; color: #888;">加载失败，请重试</td></tr>';
+                }
+            } finally {
+                reviewsLoading = false;
             }
         }
         
@@ -1461,7 +1446,7 @@
             const tbody = document.getElementById('reviews-table-body');
             
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #888;">暂无数据</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="9" class="reviews-empty-row" style="text-align: center; color: #888;">暂无数据</td></tr>';
                 return;
             }
 
@@ -1475,7 +1460,7 @@
                 return `<span class="tag ${tagClass}">${label}</span>`;
             };
             
-            tbody.innerHTML = items.map(item => {
+            const rowsHtml = items.map(item => {
                 const isChecked = selectedReviewIds.has(item.id) ? 'checked' : '';
                 return `
                 <tr>
@@ -1488,23 +1473,12 @@
                     <td>${item.review_time || '-'}</td>
                     <td id="sentiment-${item.id}">${renderSentimentCell(item.sentiment)}</td>
                     <td>
-                        <button class="btn btn-sm btn-danger" onclick="deleteReview(${item.id})" style="padding: 4px 8px; font-size: 12px;">删除</button>
+                        <button class="btn btn-small btn-danger review-row-action" onclick="deleteReview(${item.id})">删除</button>
                     </td>
                 </tr>
             `}).join('');
-            
-            // 绑定复选框事件，同步选中状态
-            tbody.querySelectorAll('.review-checkbox').forEach(cb => {
-                cb.addEventListener('change', function() {
-                    const id = parseInt(this.value);
-                    if (this.checked) {
-                        selectedReviewIds.add(id);
-                    } else {
-                        selectedReviewIds.delete(id);
-                    }
-                    updateSelectAllCheckbox();
-                });
-            });
+
+            tbody.innerHTML = rowsHtml;
             
             // 更新全选框状态
             updateSelectAllCheckbox();
@@ -1572,78 +1546,6 @@
             html += `<span style="margin-left: 10px; color: #888;">第 ${currentPage}/${totalPages} 页，共 ${total} 条</span>`;
             
             container.innerHTML = html;
-        }
-
-        function resetPreprocessView() {
-            document.getElementById('preprocess-input-count').textContent = '0';
-            document.getElementById('preprocess-processed-count').textContent = '0';
-            document.getElementById('preprocess-duplicate-count').textContent = '0';
-            document.getElementById('preprocess-empty-count').textContent = '0';
-            document.getElementById('preprocess-vector-size').textContent = '0';
-            document.getElementById('preprocess-tfidf-preview').textContent = '尚未执行预处理';
-            document.getElementById('preprocess-table-body').innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">暂无数据</td></tr>';
-        }
-
-        async function runPreprocess() {
-            const productId = document.getElementById('preprocess-product-id').value.trim();
-            const maxReviews = parseInt(document.getElementById('preprocess-max-reviews').value, 10) || 1000;
-            const sampleSize = parseInt(document.getElementById('preprocess-sample-size').value, 10) || 10;
-
-            try {
-                showToast('正在执行预处理...', 'warning');
-                const res = await fetch('/api/preprocess/run', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    credentials: 'include',
-                    body: JSON.stringify({
-                        product_id: productId,
-                        max_reviews: maxReviews,
-                        sample_size: sampleSize
-                    })
-                });
-
-                const data = await res.json();
-                if (data.code !== 200) {
-                    showToast(data.message || '预处理失败', 'error');
-                    return;
-                }
-
-                const result = data.data || {};
-                document.getElementById('preprocess-input-count').textContent = result.input_count || 0;
-                document.getElementById('preprocess-processed-count').textContent = result.processed_count || 0;
-                document.getElementById('preprocess-duplicate-count').textContent = result.duplicate_removed || 0;
-                document.getElementById('preprocess-empty-count').textContent = result.empty_removed || 0;
-
-                const shape = (result.tfidf && result.tfidf.shape) ? result.tfidf.shape : [0, 0];
-                document.getElementById('preprocess-vector-size').textContent = shape[1] || 0;
-
-                const topFeatures = (result.tfidf && result.tfidf.top_features) ? result.tfidf.top_features : [];
-                const topFeatureText = topFeatures.slice(0, 8).map(item => `${item.word}(${item.weight})`).join('、');
-                document.getElementById('preprocess-tfidf-preview').textContent = topFeatureText ? `TF-IDF关键词: ${topFeatureText}` : '暂无TF-IDF特征';
-
-                const tbody = document.getElementById('preprocess-table-body');
-                const samples = result.samples || [];
-                if (!samples.length) {
-                    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">暂无样本数据</td></tr>';
-                } else {
-                    tbody.innerHTML = samples.map(item => `
-                        <tr>
-                            <td>${item.review_id || '-'}</td>
-                            <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(item.original || '')}</td>
-                            <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(item.cleaned || '')}</td>
-                            <td>${escapeHtml((item.tokens || []).join(' / '))}</td>
-                        </tr>
-                    `).join('');
-                }
-
-                if (result.top_keywords && result.top_keywords.length > 0) {
-                    renderWordCloud('chart-word-cloud', result.top_keywords.map(item => ({name: item.word, value: item.count})));
-                }
-                showToast(data.message || '预处理完成', 'success');
-            } catch (e) {
-                console.error('预处理失败', e);
-                showToast('预处理失败，请稍后重试', 'error');
-            }
         }
         
         // 分析选中的评论
@@ -1763,6 +1665,7 @@
                 document.getElementById('export-total-count').textContent = sentimentAnalysisData.stats.total;
                 document.getElementById('export-positive-count').textContent = sentimentAnalysisData.stats.positive;
                 document.getElementById('export-negative-count').textContent = sentimentAnalysisData.stats.negative;
+                document.getElementById('export-neutral-count').textContent = sentimentAnalysisData.stats.neutral;
             } else {
                 // 显示未分析提示，隐藏导出区域
                 noDataDiv.style.display = 'block';
@@ -1841,6 +1744,258 @@
                 loadSentimentStats();
             } else {
                 showToast('删除失败', 'error');
+            }
+        }
+
+        function renderDuplicatePreviewResult(result, message) {
+            duplicatePreviewState = {
+                inputCount: Number(result.input_count || 0),
+                duplicateCount: Number(result.duplicate_count || 0),
+                duplicateGroups: Number(result.duplicate_groups || 0),
+                remainingCount: Number(result.remaining_count || 0),
+                groups: Array.isArray(result.preview_groups) ? result.preview_groups : [],
+                message: message || '',
+                selectedGroupIndex: -1
+            };
+
+            const previewCard = document.getElementById('duplicate-preview-card');
+            const detailCard = document.getElementById('duplicate-detail-card');
+            if (previewCard) previewCard.style.display = 'block';
+            if (detailCard) detailCard.style.display = 'none';
+
+            document.getElementById('dup-preview-input-count').textContent = String(duplicatePreviewState.inputCount);
+            document.getElementById('dup-preview-group-count').textContent = String(duplicatePreviewState.duplicateGroups);
+            document.getElementById('dup-preview-duplicate-count').textContent = String(duplicatePreviewState.duplicateCount);
+            document.getElementById('dup-preview-remaining-count').textContent = String(duplicatePreviewState.remainingCount);
+
+            const messageEl = document.getElementById('dup-preview-message');
+            if (messageEl) {
+                messageEl.textContent = duplicatePreviewState.message || '预览完成';
+            }
+
+            renderDuplicatePreviewRows();
+
+            const hiddenTip = document.getElementById('dup-preview-hidden-tip');
+            if (hiddenTip) {
+                const hiddenGroups = duplicatePreviewState.duplicateGroups - duplicatePreviewState.groups.length;
+                if (hiddenGroups > 0) {
+                    hiddenTip.style.display = 'block';
+                    hiddenTip.textContent = `当前仅展示前 ${duplicatePreviewState.groups.length} 个重复组，仍有 ${hiddenGroups} 个重复组未展示。`;
+                } else {
+                    hiddenTip.style.display = 'none';
+                    hiddenTip.textContent = '';
+                }
+            }
+
+            const detailMeta = document.getElementById('dup-detail-meta');
+            const detailBody = document.getElementById('dup-detail-table-body');
+            if (detailMeta) detailMeta.textContent = '';
+            if (detailBody) {
+                detailBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #888;">请选择一个重复组查看详情</td></tr>';
+            }
+        }
+
+        function renderDuplicatePreviewRows() {
+            const tbody = document.getElementById('dup-preview-table-body');
+            if (!tbody) return;
+
+            if (!duplicatePreviewState.groups.length) {
+                tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: #888;">未发现重复组</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = duplicatePreviewState.groups.map((group, index) => {
+                const activeClass = index === duplicatePreviewState.selectedGroupIndex ? 'duplicate-row-active' : '';
+                const sampleContent = escapeHtml(group.sample_content || '');
+                return `
+                    <tr class="${activeClass}">
+                        <td>${index + 1}</td>
+                        <td>${escapeHtml(group.product_id || '-')}</td>
+                        <td>${group.total_count || 0}</td>
+                        <td>${group.keep_review_id || '-'}</td>
+                        <td>${group.delete_count || 0}</td>
+                        <td style="max-width: 360px; overflow: hidden; text-overflow: ellipsis;">${sampleContent || '-'}</td>
+                        <td><button class="btn btn-small btn-primary" onclick="viewDuplicateGroupDetail(${index})">查看详情</button></td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function viewDuplicateGroupDetail(groupIndex) {
+            const group = duplicatePreviewState.groups[groupIndex];
+            if (!group) {
+                showToast('该重复组不存在', 'error');
+                return;
+            }
+
+            duplicatePreviewState.selectedGroupIndex = groupIndex;
+            renderDuplicatePreviewRows();
+
+            const detailCard = document.getElementById('duplicate-detail-card');
+            const detailMeta = document.getElementById('dup-detail-meta');
+            const detailBody = document.getElementById('dup-detail-table-body');
+            const reviews = Array.isArray(group.all_reviews) ? group.all_reviews : [];
+
+            if (detailCard) detailCard.style.display = 'block';
+            if (detailMeta) {
+                detailMeta.textContent = `第 ${groupIndex + 1} 组，商品ID：${group.product_id || '-'}，组内共 ${group.total_count || 0} 条，保留ID：${group.keep_review_id || '-'}，可删除 ${group.delete_count || 0} 条。`;
+            }
+
+            if (!detailBody) return;
+            if (!reviews.length) {
+                detailBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #888;">该组暂无详情数据</td></tr>';
+                return;
+            }
+
+            detailBody.innerHTML = reviews.map(review => {
+                const reviewId = review.id == null ? '-' : review.id;
+                const ratingText = (review.rating === null || review.rating === undefined || review.rating === '') ? '-' : review.rating;
+                const statusTag = Number(review.id) === Number(group.keep_review_id)
+                    ? '<span class="tag tag-positive">保留</span>'
+                    : '<span class="tag tag-negative">重复</span>';
+
+                return `
+                    <tr>
+                        <td>${reviewId}</td>
+                        <td>${statusTag}</td>
+                        <td>${escapeHtml(review.product_name || '-')}</td>
+                        <td>${ratingText}</td>
+                        <td>${escapeHtml(review.review_time || '-')}</td>
+                        <td class="duplicate-content-cell">${escapeHtml(review.content || '')}</td>
+                    </tr>
+                `;
+            }).join('');
+
+            if (detailCard) {
+                detailCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }
+
+        function hideDuplicateGroupDetail() {
+            duplicatePreviewState.selectedGroupIndex = -1;
+            renderDuplicatePreviewRows();
+
+            const detailCard = document.getElementById('duplicate-detail-card');
+            const detailMeta = document.getElementById('dup-detail-meta');
+            const detailBody = document.getElementById('dup-detail-table-body');
+
+            if (detailCard) detailCard.style.display = 'none';
+            if (detailMeta) detailMeta.textContent = '';
+            if (detailBody) {
+                detailBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #888;">请选择一个重复组查看详情</td></tr>';
+            }
+        }
+
+        function clearDuplicatePreviewPanels() {
+            duplicatePreviewState = createEmptyDuplicatePreviewState();
+
+            const previewCard = document.getElementById('duplicate-preview-card');
+            const detailCard = document.getElementById('duplicate-detail-card');
+            if (previewCard) previewCard.style.display = 'none';
+            if (detailCard) detailCard.style.display = 'none';
+        }
+
+        // 预览重复评论（不删除）
+        async function previewDuplicateReviews() {
+            const payload = {
+                product_id: document.getElementById('filter-product-id').value.trim(),
+                product_name: document.getElementById('filter-product-name').value.trim(),
+                start_time: document.getElementById('filter-start-time').value,
+                end_time: document.getElementById('filter-end-time').value,
+                preview_limit: 10
+            };
+
+            try {
+                showToast('正在预览重复组...', 'warning');
+
+                const previewCard = document.getElementById('duplicate-preview-card');
+                const previewBody = document.getElementById('dup-preview-table-body');
+                const messageEl = document.getElementById('dup-preview-message');
+                const hiddenTip = document.getElementById('dup-preview-hidden-tip');
+                if (previewCard) previewCard.style.display = 'block';
+                if (previewBody) {
+                    previewBody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: #888;">正在加载预览数据...</td></tr>';
+                }
+                if (messageEl) messageEl.textContent = '正在预览重复组，请稍候...';
+                if (hiddenTip) hiddenTip.style.display = 'none';
+
+                const res = await fetch('/api/reviews/preview-duplicates', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    credentials: 'include',
+                    body: JSON.stringify(payload)
+                });
+
+                const data = await res.json();
+                if (data.code !== 200) {
+                    showToast(data.message || '预览失败', 'error');
+                    return;
+                }
+
+                const result = data.data || {};
+                const duplicateGroups = result.duplicate_groups || 0;
+
+                renderDuplicatePreviewResult(result, data.message || '预览完成');
+
+                if (duplicateGroups === 0) {
+                    showToast(data.message || '未发现重复评论', 'success');
+                    return;
+                }
+
+                showToast(`预览完成：${duplicateGroups} 个重复组，点击“查看详情”查看完整评论`, 'warning');
+            } catch (e) {
+                console.error('预览重复组失败:', e);
+                showToast('预览重复组失败', 'error');
+            }
+        }
+
+        // 删除重复评论（保留每组首条）
+        async function deleteDuplicateReviews() {
+            const payload = {
+                product_id: document.getElementById('filter-product-id').value.trim(),
+                product_name: document.getElementById('filter-product-name').value.trim(),
+                start_time: document.getElementById('filter-start-time').value,
+                end_time: document.getElementById('filter-end-time').value
+            };
+
+            const hasFilter = Boolean(payload.product_id || payload.product_name || payload.start_time || payload.end_time);
+            const scopeText = hasFilter ? '当前筛选范围' : '全部评论';
+
+            if (!confirm(`确定要删除${scopeText}中的重复评论吗？该操作不可恢复。`)) {
+                return;
+            }
+
+            try {
+                showToast('正在删除重复评论...', 'warning');
+
+                const res = await fetch('/api/reviews/delete-duplicates', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    credentials: 'include',
+                    body: JSON.stringify(payload)
+                });
+
+                const data = await res.json();
+
+                if (data.code === 200) {
+                    const deletedCount = (data.data && data.data.deleted_count) ? data.data.deleted_count : 0;
+                    showToast(data.message || '处理完成', deletedCount > 0 ? 'success' : 'warning');
+
+                    selectedReviewIds.clear();
+                    document.querySelectorAll('.review-checkbox').forEach(cb => cb.checked = false);
+                    updateSelectAllCheckbox();
+
+                    clearDuplicatePreviewPanels();
+
+                    loadReviews(1);
+                    loadSentimentStats();
+                    loadOverviewSentimentStats();
+                } else {
+                    showToast(data.message || '删除重复评论失败', 'error');
+                }
+            } catch (e) {
+                console.error('删除重复评论失败:', e);
+                showToast('删除重复评论失败', 'error');
             }
         }
         
@@ -1933,7 +2088,6 @@
                 if (data.code === 200) {
                     showToast(data.message, 'success');
                     renderTopics(data.data);
-                    loadTopicStats();
                 } else {
                     showToast(data.message, 'error');
                 }
@@ -2009,72 +2163,24 @@
             window.URL.revokeObjectURL(url);
         }
 
-        // 导出数据（通用导出页面使用）
+        async function doGeneralExport(exportType) {
+            window.open('/api/export/excel', '_blank');
+            showToast('正在导出完整分析文件...', 'success');
+        }
+
+        // 导出数据（兼容旧入口）
         async function exportData() {
-            const exportType = document.getElementById('export-type').value;
+            await doGeneralExport('full');
+        }
 
-            if (exportType === 'sentiment') {
-                window.open('/api/export/excel', '_blank');
-                showToast('正在导出情感分析结果...', 'success');
-                return;
-            }
+        // 情感分析页的综合导出入口
+        async function exportDataFromSentiment() {
+            await doGeneralExport('full');
+        }
 
-            if (exportType === 'topics') {
-                window.open('/api/export/topics', '_blank');
-                showToast('正在导出主题关键词CSV...', 'success');
-                return;
-            }
-
-            if (exportType === 'report') {
-                try {
-                    showToast('正在生成分析报告...', 'warning');
-
-                    const [topicRes, keywordRes] = await Promise.allSettled([
-                        fetch('/api/topic/list', {credentials: 'include'}),
-                        fetch('/api/keywords/top?top_n=20', {credentials: 'include'})
-                    ]);
-
-                    let topics = [];
-                    let keywords = [];
-
-                    if (topicRes.status === 'fulfilled') {
-                        const topicData = await topicRes.value.json();
-                        if (topicData.code === 200) {
-                            topics = topicData.data || [];
-                        }
-                    }
-
-                    if (keywordRes.status === 'fulfilled') {
-                        const keywordData = await keywordRes.value.json();
-                        if (keywordData.code === 200) {
-                            keywords = keywordData.data.keywords || [];
-                        }
-                    }
-
-                    const res = await fetch('/api/export/report', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        credentials: 'include',
-                        body: JSON.stringify({
-                            stats: sentimentAnalysisData.stats,
-                            topics,
-                            keywords
-                        })
-                    });
-
-                    if (!res.ok) {
-                        const err = await res.json();
-                        showToast(err.message || '报告导出失败', 'error');
-                        return;
-                    }
-
-                    await downloadResponseFile(res, '评论分析报告.md');
-                    showToast('分析报告导出成功', 'success');
-                } catch (e) {
-                    console.error('导出报告失败', e);
-                    showToast('分析报告导出失败', 'error');
-                }
-            }
+        // 情感分析页单入口导出
+        async function exportAllInOne() {
+            await doGeneralExport('full');
         }
         
         // 导出情感分析结果（包含图表）
@@ -2406,120 +2512,6 @@
             }
         }
         
-        // 加载词典
-        async function loadDictionary() {
-            try {
-                const [dictRes, stopRes] = await Promise.all([
-                    fetch('/api/admin/dictionary', {credentials: 'include'}),
-                    fetch('/api/admin/stopwords', {credentials: 'include'})
-                ]);
-                
-                const dictData = await dictRes.json();
-                const stopData = await stopRes.json();
-                
-                // 渲染自定义词典
-                const dictList = document.getElementById('dict-list');
-                if (dictData.code === 200 && dictData.data.length > 0) {
-                    dictList.innerHTML = dictData.data.map(item => `
-                        <div style="display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #f0f0f0;">
-                            <span>${item.word}</span>
-                            <button class="btn btn-small btn-danger" onclick="deleteDictWord(${item.id})">删除</button>
-                        </div>
-                    `).join('');
-                }
-                
-                // 渲染停用词
-                const stopList = document.getElementById('stopwords-list');
-                if (stopData.code === 200 && stopData.data.length > 0) {
-                    stopList.innerHTML = stopData.data.map(item => `
-                        <div style="display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #f0f0f0;">
-                            <span>${item.word}</span>
-                            <button class="btn btn-small btn-danger" onclick="deleteStopword(${item.id})">删除</button>
-                        </div>
-                    `).join('');
-                }
-            } catch (e) {
-                console.error('加载词典失败', e);
-            }
-        }
-        
-        // 添加词典词条
-        async function addDictWord() {
-            const word = document.getElementById('dict-word').value.trim();
-            const type = document.getElementById('dict-type').value;
-            
-            if (!word) {
-                showToast('请输入词条', 'warning');
-                return;
-            }
-            
-            try {
-                const url = type === 'stopword' ? '/api/admin/stopwords' : '/api/admin/dictionary';
-                const body = type === 'stopword' ? {word} : {word, word_type: 'custom'};
-                
-                const res = await fetch(url, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    credentials: 'include',
-                    body: JSON.stringify(body)
-                });
-                
-                const data = await res.json();
-                
-                if (data.code === 200) {
-                    showToast('添加成功', 'success');
-                    document.getElementById('dict-word').value = '';
-                    loadDictionary();
-                } else {
-                    showToast(data.message, 'error');
-                }
-            } catch (e) {
-                showToast('添加失败', 'error');
-            }
-        }
-        
-        // 删除词典词条
-        async function deleteDictWord(id) {
-            try {
-                const res = await fetch(`/api/admin/dictionary/${id}`, {
-                    method: 'DELETE',
-                    credentials: 'include'
-                });
-                
-                const data = await res.json();
-                
-                if (data.code === 200) {
-                    showToast('删除成功', 'success');
-                    loadDictionary();
-                } else {
-                    showToast(data.message, 'error');
-                }
-            } catch (e) {
-                showToast('删除失败', 'error');
-            }
-        }
-        
-        // 删除停用词
-        async function deleteStopword(id) {
-            try {
-                const res = await fetch(`/api/admin/stopwords/${id}`, {
-                    method: 'DELETE',
-                    credentials: 'include'
-                });
-                
-                const data = await res.json();
-                
-                if (data.code === 200) {
-                    showToast('删除成功', 'success');
-                    loadDictionary();
-                } else {
-                    showToast(data.message, 'error');
-                }
-            } catch (e) {
-                showToast('删除失败', 'error');
-            }
-        }
-        
         // ========== 爬虫相关函数 ==========
         
         let crawlerTimer = null;
@@ -2555,9 +2547,11 @@
                     document.getElementById('btn-stop-crawler').disabled = false;
                     document.getElementById('crawler-status-text').textContent = '运行中';
                     document.getElementById('crawler-message').textContent = data.message;
+                    renderCrawlerLogs([]);
                     
                     // 开始定时刷新状态
-                    crawlerTimer = setInterval(refreshCrawlerStatus, 2000);
+                    refreshCrawlerStatus();
+                    crawlerTimer = setInterval(refreshCrawlerStatus, 1000);
                 } else {
                     showToast(data.message, 'error');
                 }
@@ -2590,6 +2584,21 @@
             }
         }
         
+        function renderCrawlerLogs(logs) {
+            const logList = document.getElementById('crawler-log-list');
+            const logCount = document.getElementById('crawler-log-count');
+            const entries = Array.isArray(logs) ? logs.slice(-120) : [];
+
+            if (logCount) {
+                logCount.textContent = `${entries.length} 条`;
+            }
+
+            if (logList) {
+                logList.textContent = entries.length > 0 ? entries.join('\n') : '等待任务开始...';
+                logList.scrollTop = logList.scrollHeight;
+            }
+        }
+
         // 刷新爬虫状态
         async function refreshCrawlerStatus() {
             try {
@@ -2603,6 +2612,7 @@
                     document.getElementById('crawler-progress-text').textContent = status.progress + '%';
                     document.getElementById('crawler-progress-bar').style.width = status.progress + '%';
                     document.getElementById('crawler-message').textContent = status.message;
+                    renderCrawlerLogs(status.logs || []);
                     
                     if (status.total > 0) {
                         document.getElementById('crawler-message').textContent += ` (已获取 ${status.current}/${status.total} 条)`;

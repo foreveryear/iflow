@@ -45,7 +45,7 @@ def parse_time(time_text):
             return datetime(int(year), int(month), int(day))
         
         # 4. 尝试解析 "2024年01月15日" 格式（完整中文日期）
-        match = re.match(r'(\d{4})年(\d{2})月(\d{2})日', time_text)
+        match = re.match(r'(\d{4})年(\d{1,2})月(\d{1,2})日', time_text)
         if match:
             year, month, day = match.groups()
             return datetime(int(year), int(month), int(day))
@@ -108,24 +108,25 @@ def parse_time(time_text):
 def test_parse_time():
     """测试时间解析功能"""
     test_cases = [
-        # (输入, 期望包含的描述)
-        ("2024-01-15", "标准日期"),
-        ("2024-01-15 12:30:45", "带时间的日期"),
-        ("2024.01.15", "点分隔日期"),
-        ("2024/01/15", "斜杠分隔日期"),
-        ("2024年01月15日", "完整中文日期"),
-        ("01月15日", "今年中文日期"),
-        ("3月8日", "短中文日期"),
-        ("昨天", "昨天"),
-        ("昨天 14:30", "昨天带时间"),
-        ("3天前", "X天前"),
-        ("5小时前", "X小时前"),
-        ("30分钟前", "X分钟前"),
-        ("刚刚", "刚刚"),
-        ("1705312800000", "毫秒时间戳"),
-        ("1705312800", "秒时间戳"),
-        ("", "空字符串"),
-        (None, "None值"),
+        # (输入, 描述, 期望是否能解析出时间)
+        ("2024-01-15", "标准日期", True),
+        ("2024-01-15 12:30:45", "带时间的日期", True),
+        ("2024.01.15", "点分隔日期", True),
+        ("2024/01/15", "斜杠分隔日期", True),
+        ("2024年01月15日", "完整中文日期", True),
+        ("2026年2月28日", "完整中文日期(单数字月份)", True),
+        ("01月15日", "今年中文日期", True),
+        ("3月8日", "短中文日期", True),
+        ("昨天", "昨天", True),
+        ("昨天 14:30", "昨天带时间", True),
+        ("3天前", "X天前", True),
+        ("5小时前", "X小时前", True),
+        ("30分钟前", "X分钟前", True),
+        ("刚刚", "刚刚", True),
+        ("1705312800000", "毫秒时间戳", True),
+        ("1705312800", "秒时间戳", True),
+        ("", "空字符串", False),
+        (None, "None值", False),
     ]
     
     print("=" * 60)
@@ -135,16 +136,16 @@ def test_parse_time():
     success_count = 0
     fail_count = 0
     
-    for test_input, description in test_cases:
+    for test_input, description, should_parse in test_cases:
         result = parse_time(test_input)
-        if result:
+        if (result is not None) == should_parse:
             success_count += 1
             status = "✓"
-            result_str = result.strftime('%Y-%m-%d %H:%M:%S')
+            result_str = result.strftime('%Y-%m-%d %H:%M:%S') if result else "解析失败(符合预期)"
         else:
             fail_count += 1
             status = "✗"
-            result_str = "解析失败"
+            result_str = result.strftime('%Y-%m-%d %H:%M:%S') if result else "解析失败"
         
         print(f"{status} {description:20s} | 输入: {str(test_input):25s} | 结果: {result_str}")
     

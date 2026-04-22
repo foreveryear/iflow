@@ -25,6 +25,7 @@ def test_extract_more_comments():
     
     max_pages = input("请输入要爬取的页数（默认3页）: ").strip()
     max_pages = int(max_pages) if max_pages.isdigit() else 3
+    max_comments = max(20, max_pages * 20)
     
     # 初始化爬虫（非无头模式以便观察）
     crawler = TaobaoCommentCrawler(headless=False)
@@ -41,11 +42,11 @@ def test_extract_more_comments():
             print("登录失败")
             return
         
-        # 使用 crawl_comments 方法完整测试
-        print(f"\n开始爬取商品 {test_item_id} 的评论，共 {max_pages} 页...")
+        # 使用 crawl_comments 方法完整测试（按每页约20条估算）
+        print(f"\n开始爬取商品 {test_item_id} 的评论，目标约 {max_comments} 条...")
         print("-" * 70)
         
-        comments = crawler.crawl_comments(test_item_id, max_pages=max_pages)
+        comments = crawler.crawl_comments(test_item_id, max_comments=max_comments)
         
         print("\n" + "=" * 70)
         print(f"爬取完成！共获取 {len(comments)} 条评论")

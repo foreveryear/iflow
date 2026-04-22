@@ -248,7 +248,7 @@ async function main() {
     fontSize: 16, bold: true, color: 'ED8936', fontFace: 'Arial'
   });
   
-  slide5.addText('• Pang & Lee (2008): 情感分析基础理论与方法体系\n• Liu (2012): 情感词典构建与观点挖掘技术\n• Socher et al. (2013): 递归神经网络情感分类\n• Devlin et al. (2019): BERT预训练模型在NLP中的应用', {
+  slide5.addText('• Pang & Lee (2008): 情感分析基础理论与方法体系\n• Liu (2012): 情感知识构建与观点挖掘技术\n• Socher et al. (2013): 递归神经网络情感分类\n• Devlin et al. (2019): BERT预训练模型在NLP中的应用', {
     x: 0.5, y: 1.75, w: 9, h: 1.1,
     fontSize: 13, color: '4A5568', fontFace: 'Arial', lineSpacing: 20
   });
@@ -261,7 +261,7 @@ async function main() {
     fontSize: 16, bold: true, color: 'ED8936', fontFace: 'Arial'
   });
   
-  slide5.addText('• 清华大学: 中文情感词典构建与细粒度情感分析\n• 中科院: 面向电商评论的情感计算方法研究\n• 阿里巴巴: 商品评论挖掘与智能推荐系统\n• 百度: 基于深度学习的情感分析平台', {
+  slide5.addText('• 清华大学: 中文情感知识构建与细粒度情感分析\n• 中科院: 面向电商评论的情感计算方法研究\n• 阿里巴巴: 商品评论挖掘与智能推荐系统\n• 百度: 基于深度学习的情感分析平台', {
     x: 0.5, y: 3.55, w: 9, h: 1.1,
     fontSize: 13, color: '4A5568', fontFace: 'Arial', lineSpacing: 20
   });

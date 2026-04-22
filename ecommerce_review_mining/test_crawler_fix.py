@@ -35,10 +35,10 @@ def test_crawler():
         print(f"{'='*60}")
         
         try:
-            # 爬取评论（只爬1页用于测试）
+            # 爬取评论（按每页约20条估算，先抓取20条用于测试）
             comments = crawler.crawl_comments(
                 item_id=item_id,
-                max_pages=1,
+                max_comments=20,
                 progress_callback=lambda cur, total, msg: print(f"  进度: {cur}/{total} - {msg}")
             )
             
@@ -83,7 +83,7 @@ def test_redirect_handling():
     for url in short_urls:
         print(f"\n测试短链接: {url}")
         try:
-            comments = crawler.crawl_comments(url, max_pages=1)
+            comments = crawler.crawl_comments(url, max_comments=20)
             print(f"✓ 成功获取 {len(comments)} 条评论")
         except Exception as e:
             print(f"✗ 失败: {e}")
