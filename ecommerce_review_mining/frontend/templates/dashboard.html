@@ -1259,6 +1259,29 @@
         // 全局图表实例缓存
         const chartInstances = {};
 
+        function resizeSentimentCharts() {
+            ['sentiment-pie', 'sentiment-bar'].forEach(containerId => {
+                const chart = chartInstances[containerId];
+                if (!chart) {
+                    return;
+                }
+
+                try {
+                    chart.resize();
+                } catch (e) {
+                    console.warn(`调整 ${containerId} 图表大小失败:`, e);
+                }
+            });
+        }
+
+        function scheduleSentimentChartResize() {
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(resizeSentimentCharts);
+            } else {
+                setTimeout(resizeSentimentCharts, 0);
+            }
+        }
+
         async function loadOverviewSentimentStats() {
             try {
                 const res = await fetch('/api/sentiment/stats', {credentials: 'include'});
@@ -2050,6 +2073,8 @@
                     label: { show: true, position: 'top' }
                 }]
             });
+
+            scheduleSentimentChartResize();
         }
         
         // 加载情感统计页面（显示空状态提示）
@@ -2059,6 +2084,7 @@
             
             // 更新导出区域UI状态
             updateSentimentExportUI();
+            scheduleSentimentChartResize();
         }
         
         // 提取主题

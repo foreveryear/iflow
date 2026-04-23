@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timedelta
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.options import Options
@@ -48,9 +49,13 @@ class TaobaoCommentCrawler:
         use_headless = force_headless if force_headless is not None else self.headless
         options = Options()
         options.page_load_strategy = 'eager'
+        crawler_dir = os.path.dirname(os.path.abspath(__file__))
+        profile_dir = os.path.join(crawler_dir, 'chrome_profile')
+        os.makedirs(profile_dir, exist_ok=True)
+        options.add_argument(f'--user-data-dir={profile_dir}')
         
         if use_headless:
-            options.add_argument('--headless')
+            options.add_argument('--headless=new')
         
         # 反爬设置
         options.add_argument('--disable-blink-features=AutomationControlled')
@@ -68,7 +73,6 @@ class TaobaoCommentCrawler:
         
         try:
             # 查找 chromedriver 路径
-            crawler_dir = os.path.dirname(os.path.abspath(__file__))
             chromedriver_path = os.path.join(crawler_dir, 'chromedriver.exe')
             
             if os.path.exists(chromedriver_path):
@@ -93,6 +97,9 @@ class TaobaoCommentCrawler:
             self.driver.set_script_timeout(5)
             # 尽量不使用隐式等待，避免隐藏延迟
             self.driver.implicitly_wait(0)
+
+            if not use_headless:
+                self._apply_visible_window_mode()
             
             print("浏览器驱动初始化成功")
             return True
@@ -120,16 +127,20 @@ class TaobaoCommentCrawler:
             try:
                 self.driver.set_page_load_timeout(6)
                 self.driver.get(target_url)
-                time.sleep(0.05)
             except TimeoutException:
-                print("【警告】跳转商品页面超时，继续后续流程")
+                print("【警告】跳转商品页面超时，继续等待页面完成加载")
             except Exception as e:
                 print(f"【警告】跳转商品页面失败: {e}")
+
+            if self._wait_for_page_load_complete(timeout=30):
+                print("【提示】商品页面已完成加载")
+            else:
+                print("【警告】商品页面等待30秒后仍未完全加载，继续后续流程")
 
         # 如果选择了后台模式，尝试先加载已保存的cookies
         if self.headless:
             # 尝试用无头模式加载已保存的cookies
-            if self._load_cookies():
+            if self._load_cookies(target_url):
                 print("【提示】已加载保存的登录状态，无需重新登录")
                 self.logged_in = True
                 _jump_to_target_url()
@@ -167,8 +178,12 @@ class TaobaoCommentCrawler:
                 print("=" * 50)
                 print("正在按目标商品链接重建登录上下文...")
                 print("=" * 50)
-                self.driver.get(target_url)
-                time.sleep(0.05)
+                try:
+                    self.driver.get(target_url)
+                except TimeoutException:
+                    print("【警告】重建登录上下文时页面加载超时，继续后续流程")
+                except Exception as e:
+                    print(f"【警告】重建登录上下文失败: {e}")
                 current_url = self.driver.current_url.lower()
                 already_on_login_page = self._is_login_page(current_url)
                 on_product_host = any(host in current_url for host in ['item.taobao.com', 'detail.tmall.com', 'item.jd.com'])
@@ -205,6 +220,15 @@ class TaobaoCommentCrawler:
                 try:
                     current_url = self.driver.current_url
                     current_title = self.driver.title
+
+                    if self._try_redirect_from_login_page():
+                        time.sleep(0.05)
+                        current_url = self.driver.current_url
+                        current_title = self.driver.title
+
+                    if self._click_quick_enter_button():
+                        time.sleep(0.05)
+                        continue
                     
                     # 打印当前状态（尽量频繁但不刷屏）
                     elapsed = int(time.time() - start_time)
@@ -234,7 +258,8 @@ class TaobaoCommentCrawler:
                             # 如果选择了后台模式，切换到无头浏览器
                             if self.headless:
                                 print("\n【提示】正在切换到后台模式...")
-                                self._switch_to_headless()
+                                if not self._switch_to_headless(target_url):
+                                    return False
 
                             _jump_to_target_url()
                             
@@ -254,7 +279,8 @@ class TaobaoCommentCrawler:
                             # 如果选择了后台模式，切换到无头浏览器
                             if self.headless:
                                 print("\n【提示】正在切换到后台模式...")
-                                self._switch_to_headless()
+                                if not self._switch_to_headless(target_url):
+                                    return False
 
                             _jump_to_target_url()
                             
@@ -280,8 +306,17 @@ class TaobaoCommentCrawler:
         """验证是否已登录（不跳转页面）"""
         try:
             current_url = self._get_current_url_safe().lower()
-            if self._is_login_page(current_url):
-                return False
+            on_login_page = self._is_login_page(current_url)
+            if on_login_page:
+                # 登录确认页（含“快速进入”）可能已持有凭证，先尝试按 redirectURL 自动回跳
+                if self._has_login_cookie():
+                    if self._try_redirect_from_login_page():
+                        time.sleep(0.05)
+                        current_url = self._get_current_url_safe().lower()
+                        on_login_page = self._is_login_page(current_url)
+
+                if on_login_page:
+                    return False
 
             if 'login_jump' in current_url and 'login.taobao.com' not in current_url and 'login.tmall.com' not in current_url:
                 print("检测到登录回跳页")
@@ -315,14 +350,7 @@ class TaobaoCommentCrawler:
                 return True
             
             # 检查cookies
-            cookies = self.driver.get_cookies()
-            has_login_cookie = False
-            for cookie in cookies:
-                if cookie['name'] in ['_tb_token_', 'sg', 'uc1', 'uc3', 'uc4', 'mtop_partitioned_detect']:
-                    has_login_cookie = True
-                    break
-            
-            if has_login_cookie:
+            if self._has_login_cookie():
                 print("检测到登录凭证cookie")
                 return True
                 
@@ -331,6 +359,187 @@ class TaobaoCommentCrawler:
         except Exception as e:
             print(f"验证登录状态出错: {e}")
             return False
+
+    def _has_login_cookie(self):
+        """检查是否存在高可信登录凭证 cookie。"""
+        if not self.driver:
+            return False
+
+        try:
+            cookies = self.driver.get_cookies()
+        except Exception:
+            return False
+
+        login_cookie_names = {
+            '_tb_token_', 'cookie2', 'cookie1', 'cookie17', 'unb',
+            'uc1', 'uc3', 'uc4', 'sg', 'lgc', 'login',
+            'wk_unb', 'wk_cookie2', 'mtop_partitioned_detect'
+        }
+
+        for cookie in cookies:
+            try:
+                name = cookie.get('name')
+                value = cookie.get('value')
+                if name in login_cookie_names and value not in (None, '', 'false', 'False'):
+                    return True
+            except Exception:
+                continue
+
+        return False
+
+    def _try_redirect_from_login_page(self):
+        """若处于登录确认页，尝试使用 URL 中 redirectURL 直接回跳。"""
+        if not self.driver:
+            return False
+
+        current_url = self._get_current_url_safe()
+        if not self._is_login_page(current_url):
+            return False
+
+        try:
+            from urllib.parse import urlsplit, parse_qs, unquote
+
+            parsed = urlsplit(current_url)
+            query_map = parse_qs(parsed.query, keep_blank_values=True)
+            redirect_candidates = []
+            for key in ['redirectURL', 'redirectUrl', 'redirect_url', 'redirect']:
+                redirect_candidates.extend(query_map.get(key, []))
+
+            for raw_target in redirect_candidates:
+                if not raw_target:
+                    continue
+
+                target = raw_target
+                for _ in range(3):
+                    decoded = unquote(target)
+                    if decoded == target:
+                        break
+                    target = decoded
+
+                if not target.lower().startswith(('http://', 'https://')):
+                    continue
+
+                print(f"检测到登录回跳目标，尝试自动跳转: {target}")
+                try:
+                    self.driver.get(target)
+                except TimeoutException:
+                    print("登录回跳加载超时，继续后续验证")
+
+                return True
+
+        except Exception:
+            return False
+
+        return False
+
+    def _click_quick_enter_button(self):
+        """自动点击登录页上的“快速进入”按钮。"""
+        if not self.driver:
+            return False
+
+        def _try_click_in_current_context():
+            selectors = [
+                (By.XPATH, "//*[contains(normalize-space(.), '快速进入')]") ,
+                (By.XPATH, "//*[contains(normalize-space(.), '确认登录')]") ,
+                (By.XPATH, "//*[contains(normalize-space(.), '立即进入')]") ,
+                (By.XPATH, "//*[contains(normalize-space(.), '进入淘宝')]") ,
+                (By.XPATH, "//*[contains(normalize-space(.), '进入') and not(contains(normalize-space(.), '登录'))]") ,
+                (By.CSS_SELECTOR, "button, a, [role='button'], div, span"),
+            ]
+
+            seen = set()
+            for by_type, selector in selectors:
+                try:
+                    elements = self.driver.find_elements(by_type, selector)
+                except Exception:
+                    continue
+
+                for element in elements:
+                    try:
+                        text = (element.text or element.get_attribute('innerText') or element.get_attribute('textContent') or '').strip()
+                        if not text:
+                            continue
+                        if not any(keyword in text for keyword in ['快速进入', '确认登录', '立即进入', '进入淘宝', '进入']):
+                            continue
+
+                        try:
+                            signature = f"{text}|{element.tag_name}|{element.get_attribute('class') or ''}"
+                        except Exception:
+                            signature = text
+                        if signature in seen:
+                            continue
+                        seen.add(signature)
+
+                        if not element.is_displayed():
+                            continue
+
+                        try:
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                        except Exception:
+                            pass
+
+                        click_attempts = (
+                            lambda el=element: el.click(),
+                            lambda el=element: ActionChains(self.driver).move_to_element(el).pause(0.05).click().perform(),
+                            lambda el=element: self.driver.execute_script("arguments[0].dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));", el),
+                            lambda el=element: self.driver.execute_script("arguments[0].click();", el),
+                        )
+
+                        for click_attempt in click_attempts:
+                            try:
+                                click_attempt()
+                                return text
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+
+            return None
+
+        def _search_frames(depth=0, max_depth=2):
+            result = _try_click_in_current_context()
+            if result:
+                return result
+
+            if depth >= max_depth:
+                return None
+
+            try:
+                frames = self.driver.find_elements(By.TAG_NAME, 'iframe')
+            except Exception:
+                return None
+
+            for frame in frames:
+                switched = False
+                try:
+                    self.driver.switch_to.frame(frame)
+                    switched = True
+                    result = _search_frames(depth + 1, max_depth)
+                    if result:
+                        return result
+                except Exception:
+                    continue
+                finally:
+                    if switched:
+                        try:
+                            self.driver.switch_to.parent_frame()
+                        except Exception:
+                            try:
+                                self.driver.switch_to.default_content()
+                            except Exception:
+                                pass
+
+            return None
+
+        try:
+            clicked = _search_frames()
+            if clicked:
+                print(f"检测到并点击登录确认按钮: {clicked}")
+                return True
+        except Exception:
+            pass
+
+        return False
     
     def _save_cookies(self):
         """保存登录cookies到文件"""
@@ -345,8 +554,72 @@ class TaobaoCommentCrawler:
         except Exception as e:
             print(f"保存cookies失败: {e}")
             return False
+
+    def _get_bootstrap_url(self, target_url=None):
+        """根据目标链接选择用于恢复登录态的基础页面。"""
+        normalized_url = (target_url or '').strip()
+        if not normalized_url:
+            return 'https://www.taobao.com/'
+
+        if not normalized_url.lower().startswith(('http://', 'https://')):
+            normalized_url = 'https://' + normalized_url
+
+        try:
+            from urllib.parse import urlsplit
+            host = (urlsplit(normalized_url).netloc or '').lower()
+        except Exception:
+            host = normalized_url.lower()
+
+        if 'jd.com' in host:
+            return 'https://item.jd.com/'
+        if 'tmall.com' in host:
+            return 'https://detail.tmall.com/'
+        if 'taobao.com' in host or 'tb.cn' in host:
+            return 'https://item.taobao.com/'
+
+        return 'https://www.taobao.com/'
+
+    def _should_use_true_headless(self, target_url=None):
+        """判断当前目标是否适合使用真无头模式。"""
+        bootstrap_url = self._get_bootstrap_url(target_url).lower()
+        # 淘宝/天猫在无头模式下更容易触发风控或加载不完整，优先使用最小化后台窗口
+        if 'taobao.com' in bootstrap_url or 'tmall.com' in bootstrap_url:
+            return False
+        return True
+
+    def _apply_background_window_mode(self):
+        """将可见窗口尽量隐藏到后台（最小化+移出视口）。"""
+        if not self.driver:
+            return
+
+        try:
+            self.driver.minimize_window()
+        except Exception:
+            pass
+
+        try:
+            self.driver.set_window_position(-2000, 0)
+        except Exception:
+            pass
+
+    def _apply_visible_window_mode(self):
+        """将可见窗口恢复到屏幕内的正常位置。"""
+        if not self.driver:
+            return
+
+        try:
+            self.driver.set_window_rect(x=80, y=60, width=1280, height=900)
+            return
+        except Exception:
+            pass
+
+        try:
+            self.driver.set_window_position(80, 60)
+            self.driver.set_window_size(1280, 900)
+        except Exception:
+            pass
     
-    def _load_cookies(self):
+    def _load_cookies(self, target_url=None):
         """从文件加载cookies，尝试免登录"""
         try:
             if not os.path.exists(self.COOKIE_FILE):
@@ -358,14 +631,20 @@ class TaobaoCommentCrawler:
                 cookies = json.load(f)
             
             # 初始化无头浏览器
-            if not self.init_driver(force_headless=True):
+            use_true_headless = self._should_use_true_headless(target_url)
+            if not self.init_driver(force_headless=use_true_headless):
                 return False
+
+            if not use_true_headless:
+                print("【提示】检测到淘宝/天猫链接，后台模式改用最小化窗口以提高抓取成功率")
+                self._apply_background_window_mode()
             
-            # 先访问淘宝首页建立域名
+            # 先访问与目标链接同域的基础页面建立 cookie 域
+            bootstrap_url = self._get_bootstrap_url(target_url)
             try:
-                self.driver.get('https://www.taobao.com/')
+                self.driver.get(bootstrap_url)
             except TimeoutException:
-                print("【提示】打开淘宝首页超时，继续加载cookies")
+                print(f"【提示】打开基础页面超时，继续加载cookies: {bootstrap_url}")
             time.sleep(0.05)
             
             # 添加cookies
@@ -381,29 +660,39 @@ class TaobaoCommentCrawler:
             
             # 刷新页面验证登录状态
             try:
-                self.driver.get('https://www.taobao.com/')
+                self.driver.get(bootstrap_url)
             except TimeoutException:
-                print("【提示】刷新淘宝首页超时，继续验证登录状态")
+                print(f"【提示】刷新基础页面超时，继续验证登录状态: {bootstrap_url}")
             time.sleep(0.05)
-            
-            if self._verify_logged_in():
-                print("【提示】成功恢复登录状态")
-                self._saved_cookies = cookies
-                return True
-            else:
-                print("【提示】保存的登录状态已过期，需要重新登录")
-                # 删除过期的cookies文件
-                try:
-                    os.remove(self.COOKIE_FILE)
-                except:
-                    pass
-                return False
+
+            for _ in range(6):
+                if self._try_redirect_from_login_page():
+                    time.sleep(0.05)
+
+                if self._verify_logged_in():
+                    print("【提示】成功恢复登录状态")
+                    self._saved_cookies = cookies
+                    return True
+
+                if self._click_quick_enter_button():
+                    time.sleep(0.05)
+                    continue
+
+                time.sleep(0.05)
+
+            print("【提示】保存的登录状态已过期，需要重新登录")
+            # 删除过期的cookies文件
+            try:
+                os.remove(self.COOKIE_FILE)
+            except:
+                pass
+            return False
                 
         except Exception as e:
             print(f"加载cookies失败: {e}")
             return False
     
-    def _switch_to_headless(self):
+    def _switch_to_headless(self, target_url=None):
         """切换到无头模式浏览器"""
         try:
             # 保存当前cookies
@@ -415,15 +704,21 @@ class TaobaoCommentCrawler:
             self.driver = None
             
             # 用无头模式重新打开浏览器
-            if not self.init_driver(force_headless=True):
+            use_true_headless = self._should_use_true_headless(target_url)
+            if not self.init_driver(force_headless=use_true_headless):
                 print("【警告】切换到无头模式失败，将继续使用可见窗口")
                 return False
+
+            if not use_true_headless:
+                print("【提示】检测到淘宝/天猫链接，后台模式改用最小化窗口以提高抓取成功率")
+                self._apply_background_window_mode()
             
-            # 先访问淘宝首页
+            # 先访问与目标链接同域的基础页面，确保 cookie 能正确注入
+            bootstrap_url = self._get_bootstrap_url(target_url)
             try:
-                self.driver.get('https://www.taobao.com/')
+                self.driver.get(bootstrap_url)
             except TimeoutException:
-                print("【提示】打开淘宝首页超时，继续切换无头模式")
+                print(f"【提示】打开基础页面超时，继续切换无头模式: {bootstrap_url}")
             time.sleep(0.05)
             
             # 恢复cookies
@@ -437,11 +732,25 @@ class TaobaoCommentCrawler:
                         continue
             
             # 刷新验证
-            self.driver.get('https://www.taobao.com/')
+            self.driver.get(bootstrap_url)
             time.sleep(0.05)
-            
-            print("【提示】已切换到后台模式")
-            return True
+
+            for _ in range(6):
+                if self._try_redirect_from_login_page():
+                    time.sleep(0.05)
+
+                if self._verify_logged_in():
+                    print("【提示】已切换到后台模式")
+                    return True
+
+                if self._click_quick_enter_button():
+                    time.sleep(0.05)
+                    continue
+
+                time.sleep(0.05)
+
+            print("【警告】切换到后台模式后登录状态未恢复")
+            return False
             
         except Exception as e:
             print(f"切换到无头模式失败: {e}")
@@ -496,6 +805,22 @@ class TaobaoCommentCrawler:
         except Exception:
             return ''
         return ''
+
+    def _wait_for_page_load_complete(self, timeout=30, poll_interval=0.2):
+        """等待当前页面完成加载，最多等待 timeout 秒。"""
+        if not self.driver:
+            return False
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if self.driver.execute_script("return document.readyState;") == 'complete':
+                    return True
+            except Exception:
+                pass
+            time.sleep(poll_interval)
+
+        return False
     
     def crawl_comments(self, item_id, max_comments=100, progress_callback=None, platform=None, original_input=None):
         """
@@ -614,32 +939,14 @@ class TaobaoCommentCrawler:
             try:
                 current_url = self.driver.current_url.lower()
                 if 'item' in current_url or 'detail' in current_url:
-                    print("  商品页刚打开，立即尝试点击'查看全部评价'...")
+                    print("  商品页刚打开，等待页面加载完成后立即尝试点击'查看全部评价'...")
+                    if self._wait_for_page_load_complete(timeout=30):
+                        print("  商品页面已完成加载")
+                    else:
+                        print("  商品页面等待30秒后仍未完全加载，继续后续流程")
                     comment_entry_opened = self._fast_click_show_all_comments()
             except Exception:
                 pass
-            
-            # 等待页面加载完成（使用快速动态检测）
-            print("  等待页面初始加载...")
-            # 快速检查页面是否加载完成
-            page_loaded = False
-            for _ in range(6):  # 最多等待约0.18秒
-                try:
-                    ready_state = self.driver.execute_script("return document.readyState;")
-                    if ready_state == "complete":
-                        # 额外检查关键元素是否存在
-                        has_content = self.driver.execute_script("""
-                            return document.body && document.body.innerHTML.length > 1000;
-                        """)
-                        if has_content:
-                            page_loaded = True
-                            break
-                except:
-                    pass
-                time.sleep(0.03)
-            
-            if not page_loaded:
-                time.sleep(0.03)
             
             # 检查当前URL，确保页面确实跳转到了商品页面
             current_url = self.driver.current_url
@@ -652,7 +959,11 @@ class TaobaoCommentCrawler:
                     current_url = self.driver.current_url
                     print(f"  处理后的URL: {current_url}")
                     if not comment_entry_opened and ('item' in current_url or 'detail' in current_url):
-                        print("  重定向完成，立即尝试点击'查看全部评价'...")
+                        print("  重定向完成，等待页面加载完成后立即尝试点击'查看全部评价'...")
+                        if self._wait_for_page_load_complete(timeout=30):
+                            print("  商品页面已完成加载")
+                        else:
+                            print("  商品页面等待30秒后仍未完全加载，继续后续流程")
                         comment_entry_opened = self._fast_click_show_all_comments()
                 else:
                     # 优化：快速检测页面重定向，减少等待时间
@@ -677,7 +988,11 @@ class TaobaoCommentCrawler:
                     print(f"  最终URL: {current_url}")
 
             if not comment_entry_opened and ('item' in current_url or 'detail' in current_url):
-                print("  商品页确认完成，立即尝试点击'查看全部评价'...")
+                print("  商品页确认完成，等待页面加载完成后立即尝试点击'查看全部评价'...")
+                if self._wait_for_page_load_complete(timeout=30):
+                    print("  商品页面已完成加载")
+                else:
+                    print("  商品页面等待30秒后仍未完全加载，继续后续流程")
                 comment_entry_opened = self._fast_click_show_all_comments()
             
             # 再次检查是否是中间页面
@@ -721,7 +1036,11 @@ class TaobaoCommentCrawler:
                     print("登录后仍停留在登录页，终止本次抓取")
                     return []
                 if not comment_entry_opened and ('item' in current_after_login or 'detail' in current_after_login):
-                    print("登录成功回到商品页，立即尝试点击'查看全部评价'...")
+                    print("登录成功回到商品页，等待页面加载完成后立即尝试点击'查看全部评价'...")
+                    if self._wait_for_page_load_complete(timeout=30):
+                        print("  商品页面已完成加载")
+                    else:
+                        print("  商品页面等待30秒后仍未完全加载，继续后续流程")
                     comment_entry_opened = self._fast_click_show_all_comments()
 
             # 再次检查是否是错误页面
@@ -1397,6 +1716,7 @@ class TaobaoCommentCrawler:
                                 element.click()
 
                             print("  ✓ 已立即点击评论入口")
+                            time.sleep(3)
                             return True
                         except Exception:
                             continue
@@ -1426,6 +1746,7 @@ class TaobaoCommentCrawler:
                 """)
                 if result:
                     print(f"  ✓ 已立即点击评论入口: {result}")
+                    time.sleep(3)
                     return True
             except Exception:
                 pass
@@ -1536,6 +1857,7 @@ class TaobaoCommentCrawler:
                                     
                                     self.driver.execute_script("arguments[0].click();", element)
                                     print("  ✓ JavaScript点击'查看全部评价'按钮成功")
+                                    time.sleep(3)
                                     
                                     # 动态检测页面跳转，最多等待0.5秒（最小等待）
                                     print("  等待页面跳转...")
@@ -1686,6 +2008,7 @@ class TaobaoCommentCrawler:
                 """)
                 if result:
                     print(f"  ✓ JavaScript点击成功: {result}")
+                    time.sleep(3)
                     
                     # 动态检测页面跳转，最多等待2秒（优化后）
                     print("  等待页面跳转...")
@@ -2099,6 +2422,7 @@ class TaobaoCommentCrawler:
                 break
 
             time.sleep(0.01)
+            time.sleep(1)
             new_count = self._count_loaded_comment_nodes()
 
             if new_count > current_count:
@@ -2512,6 +2836,7 @@ class TaobaoCommentCrawler:
                         break
 
                 time.sleep(0.01)
+                time.sleep(1)
 
             # 先从评论容器里建立内容到时间的映射，后续JS结果可以直接补齐时间字段
             comment_time_map = {}
@@ -2749,6 +3074,7 @@ class TaobaoCommentCrawler:
                     last_count = current_count
 
                 time.sleep(0.03)
+                time.sleep(1)
 
                 batch_comments = self._collect_rate_page_comments(product_name, item_id, seen_signatures)
                 new_added = 0
